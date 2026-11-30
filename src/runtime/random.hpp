@@ -1,6 +1,7 @@
 // Random numbers compatible with PyTorch's CPU generator, so a seed reproduces the reference pipeline.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 

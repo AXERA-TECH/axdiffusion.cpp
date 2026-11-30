@@ -1,3 +1,9 @@
 build/
+build-host/
+build-aarch64/
+build-native/
 *.png
 output/
+__pycache__/
+export/__pycache__/
+!tests/data/ref2va/*.png

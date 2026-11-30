@@ -56,6 +56,8 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         fn(*job);
     }
+    // Recently submitted jobs, newest first, including finished jobs still kept by the queue.
+    std::vector<std::shared_ptr<Job>> recent(size_t limit = 0) const;
     // Waits for any change of the job (progress or state) after `seen` updates; returns the new update count.
     uint64_t wait_update(const std::shared_ptr<Job> &job, uint64_t seen, double timeout_s);
     size_t pending() const;

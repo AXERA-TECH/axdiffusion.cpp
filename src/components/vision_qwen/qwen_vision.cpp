@@ -43,6 +43,9 @@ VisionEncoder::VisionEncoder(const ModelDir &dir) {
     for (auto &t : tiers_)
         if (t.second.paths.size() != std::size(kKernels))
             fail("vision-vit capacity " + std::to_string(t.first) + " is missing kernels");
+    // optional: attention with a key mask, for grids whose patch count is not a multiple of 128 (video keyframes)
+    for (auto &kv : dir.tiers("vision-vit-attn-masked", "cap "))
+        if (tiers_.count(kv.first)) tiers_[kv.first].paths["attn-masked"] = kv.second;
 
     SafeTensors st(dir.file(kWeights));
     bank_ = std::make_unique<TensorBank>("vit-weights");
@@ -106,11 +109,16 @@ void VisionEncoder::workspace(int cap) {
 
 VisionFeatures VisionEncoder::encode(const std::vector<float> &pixel_values, int gh, int gw) {
     const int used = gh * gw;
-    if (gh % 2 || gw % 2 || used % kRowTile)
-        fail("vision grid " + std::to_string(gh) + "x" + std::to_string(gw) + " is not supported");
+    if (gh % 2 || gw % 2) fail("vision grid " + std::to_string(gh) + "x" + std::to_string(gw) + " is not supported");
     if (pixel_values.size() != size_t(used) * kPatchDim) fail("vision pixel_values size mismatch");
-    const int need = (used + kQueryBlock - 1) / kQueryBlock * kQueryBlock + kQueryBlock;
+    // the kernels work on whole 128-row tiles; a partial last tile needs the masked attention kernel
+    const int rows = (used + kRowTile - 1) / kRowTile * kRowTile;
+    const bool masked = rows != used;
+    const int need = (rows + kQueryBlock - 1) / kQueryBlock * kQueryBlock + kQueryBlock;
     auto it = tiers_.lower_bound(need);
+    if (masked && it != tiers_.end() && !it->second.paths.count("attn-masked"))
+        fail("vision grid " + std::to_string(gh) + "x" + std::to_string(gw) +
+             " needs a vision-vit-attn-masked kernel (patch count is not a multiple of 128)");
     if (it == tiers_.end())
         fail("the reference image is too elongated for the vision kernels (" + std::to_string(gw * 16) + "x" +
              std::to_string(gh * 16) + " after resizing; at most " + std::to_string(max_patches()) + " patches)");
@@ -174,13 +182,20 @@ VisionFeatures VisionEncoder::encode(const std::vector<float> &pixel_values, int
         cos_.buf().upload(cs.data(), cs.size() * 2);
         sin_.buf().upload(sn.data(), sn.size() * 2);
     }
-    const int32_t b[3] = {0, used, cap};
+    const int32_t b[3] = {0, rows, cap};
     bounds_.buf().upload(b, sizeof(b));
+    if (masked) {
+        if (key_bias_.size() != size_t(cap) * 16 * 2) key_bias_ = DeviceBuffer(size_t(cap) * 16 * 2, "vit-key-bias");
+        std::vector<uint16_t> kb(size_t(cap) * 16, 0);
+        const uint16_t neg = f32_to_bf16(-1e30f);
+        std::fill(kb.begin() + size_t(used) * 16, kb.end(), neg);
+        key_bias_.buf().upload(kb.data(), kb.size() * 2);
+    }
 
     if (!stream_) stream_ = std::make_unique<Stream>();
     auto w = [&](const std::string &name) { return bank_->get(name); };
     const Buf bounds = bounds_.buf();
-    Model &embed = kernel(tier, "embed"), &pre = kernel(tier, "pre"), &attn = kernel(tier, "attn"),
+    Model &embed = kernel(tier, "embed"), &pre = kernel(tier, "pre"), &attn = kernel(tier, masked ? "attn-masked" : "attn"),
           &post = kernel(tier, "post"), &merge = kernel(tier, "merge"), &merge_ds = kernel(tier, "merge-ds");
     embed.submit(*stream_,
                  {{"sequence_bounds", bounds}, {"px", px_}, {"w_patch", w("patch_embed.proj.weight")},
@@ -201,7 +216,11 @@ VisionFeatures VisionEncoder::encode(const std::vector<float> &pixel_values, int
                     {"ln1_w", w(p + "norm1.weight")}, {"ln1_b", w(p + "norm1.bias")},
                     {"w_qkv", w(p + "attn.qkv.weight")}, {"b_qkv", w(p + "attn.qkv.bias")}},
                    {{"q_out", q_}, {"k_out", k_}, {"v_out", v_}});
-        attn.submit(*stream_, {{"sequence_bounds", bounds}, {"q_in", q_}, {"k_in", k_}, {"v_in", v_}}, {{"out", attn_}});
+        {
+            Bindings ain = {{"sequence_bounds", bounds}, {"q_in", q_}, {"k_in", k_}, {"v_in", v_}};
+            if (masked) ain["key_bias"] = key_bias_;
+            attn.submit(*stream_, ain, {{"out", attn_}});
+        }
         post.submit(*stream_,
                     {{"sequence_bounds", bounds}, {"x", x_[cur]}, {"attn", attn_},
                      {"w_o", w(p + "attn.proj.weight")}, {"b_o", w(p + "attn.proj.bias")},

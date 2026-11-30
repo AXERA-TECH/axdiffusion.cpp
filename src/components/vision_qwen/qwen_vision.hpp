@@ -48,6 +48,7 @@ private:
     std::unique_ptr<Stream> stream_;
     int cap_ = 0;  // capacity the buffers below are sized for
     DeviceBuffer bounds_, px_, pos_, cos_, sin_, x_[2], q_, k_, v_, attn_, out_[4];
+    DeviceBuffer key_bias_;  // [cap,16] bf16, masks the padded keys of a partial last 128-row tile
 };
 
 }  // namespace axd

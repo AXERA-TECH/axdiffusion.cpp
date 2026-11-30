@@ -18,11 +18,19 @@ struct ModelOptions {
     int device = 0;
 };
 
+struct SizePreset {
+    std::string name;
+    int width = 0, height = 0;
+    double duration_seconds = 0;
+    bool ready = false;
+};
+
 struct ModelInfo {
     std::string arch;                       // "minimax-h3-image", ...
     std::string name;                       // id reported by the APIs
     std::vector<Task> tasks;                // what run() accepts
     std::vector<std::array<int, 2>> sizes;  // supported {width, height}
+    std::vector<SizePreset> presets;        // named video presets, including not-yet-ready ones
     int max_prompt_tokens = 0;
     int max_references = 0;
     bool lora = false;

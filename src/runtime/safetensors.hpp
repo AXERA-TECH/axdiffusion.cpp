@@ -34,7 +34,12 @@ public:
     std::vector<std::string> names() const;  // header order is not preserved; sorted
     const std::string &path() const { return path_; }
     int fd() const { return fd_; }
-    uint64_t file_offset(const TensorView &t) const { return uint64_t(t.data - base_); }
+    // Works for views into the mapping and for views moved to the in-memory copy by read_all().
+    uint64_t file_offset(const TensorView &t) const {
+        const uint8_t *o = owned_.get();
+        if (o && t.data >= o && t.data < o + map_size_) return uint64_t(t.data - o);
+        return uint64_t(t.data - base_);
+    }
     // Read the tensors whose name starts with one of `prefixes` (all when empty) into memory with `threads`
     // parallel preads and point their views at the copy. For tensors that are transformed on the host this is
     // much faster than faulting the mapping in page by page; other tensors keep using the mapping.

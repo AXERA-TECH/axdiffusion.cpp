@@ -22,6 +22,7 @@ struct ServerContext {
 void register_openai(httplib::Server &srv, ServerContext &ctx);  // /v1/models, /v1/images/*, /v1/loras, /files/*
 void register_a1111(httplib::Server &srv, ServerContext &ctx);   // /sdapi/v1/*
 void register_jobs(httplib::Server &srv, ServerContext &ctx);    // /v1/jobs (async, progress via SSE)
+void register_videos(httplib::Server &srv, ServerContext &ctx);  // /v1/videos (async video + audio)
 void register_web(httplib::Server &srv, ServerContext &ctx);     // / and /health
 
 // ---- shared helpers (api_util.cpp)

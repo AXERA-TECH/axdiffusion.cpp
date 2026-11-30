@@ -161,23 +161,23 @@ DeviceBuffer &DeviceBuffer::operator=(DeviceBuffer &&o) noexcept {
 
 // ---------------------------------------------------------------- TensorBank
 void TensorBank::add(const std::string &name, const void *src, size_t size) {
-    if (storage_.size()) fail("tensor bank " + name_ + " already materialized");
+    if (!storage_.empty()) fail("tensor bank " + name_ + " already materialized");
     size_t offset = (total_ + 255) / 256 * 256;
     pending_.push_back({name, offset, src, size});
     total_ = offset + size;
 }
 
 void TensorBank::add_file(const std::string &name, int fd, uint64_t file_offset, size_t size) {
-    if (storage_.size()) fail("tensor bank " + name_ + " already materialized");
+    if (!storage_.empty()) fail("tensor bank " + name_ + " already materialized");
     size_t offset = (total_ + 255) / 256 * 256;
     pending_.push_back({name, offset, nullptr, size, fd, file_offset});
     total_ = offset + size;
 }
 
 void TensorBank::allocate() {
-    if (storage_.size()) return;
-    storage_ = DeviceBuffer(total_, name_);
-    Buf all = storage_.buf();
+    if (!storage_.empty()) return;
+    storage_.emplace_back(total_, name_);
+    Buf all = storage_.front().buf();
     for (auto &p : pending_) entries_[p.name] = all.view(p.offset, p.size);
 }
 
@@ -186,7 +186,7 @@ void TensorBank::fill() {
 }
 
 void TensorBank::materialize() {
-    if (storage_.size() && pending_.empty()) return;
+    if (!storage_.empty() && pending_.empty()) return;
     materialize_parallel({this}, 1);
 }
 
@@ -202,7 +202,7 @@ void materialize_parallel(const std::vector<TensorBank *> &banks, unsigned threa
     std::vector<Job> jobs;
     for (auto *b : banks) {
         b->allocate();
-        Buf all = b->storage_.buf();
+        Buf all = b->storage_.front().buf();
         for (auto &p : b->pending_) {
             if (!p.src && p.fd < 0) continue;
             for (size_t o = 0; o < p.size; o += kJob) {
@@ -228,7 +228,7 @@ void materialize_parallel(const std::vector<TensorBank *> &banks, unsigned threa
                 buf.resize(kJob);
                 for (size_t done = 0; done < j.n;) {
                     ssize_t r = ::pread(j.fd, buf.data() + done, j.n - done, off_t(j.file_offset + done));
-                    if (r <= 0) fail("weight file read failed");
+                    if (r <= 0) fail("weight file read failed: fd " + std::to_string(j.fd) + " off " + std::to_string(j.file_offset + done) + " n " + std::to_string(j.n - done) + " r " + std::to_string(r) + " errno " + std::to_string(errno));
                     done += size_t(r);
                 }
                 drop_cache(j.fd, j.file_offset, j.n);

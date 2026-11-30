@@ -74,6 +74,7 @@ int main(int argc, char **argv) {
         axd::register_openai(srv, ctx);
         axd::register_a1111(srv, ctx);
         axd::register_jobs(srv, ctx);
+        axd::register_videos(srv, ctx);
 
         g_server = &srv;
         std::signal(SIGINT, on_signal);

@@ -163,6 +163,43 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 .thumb img{transition:transform 600ms var(--ease)}
 .thumb[aria-current=true] .pic{border-color:var(--sun)}
 
+/* ---------- video ---------- */
+.vmode-note{font-size:12px;color:var(--muted);margin-top:7px}
+.vframe-preview{position:relative;width:min(100%,240px);aspect-ratio:16/9;margin-bottom:9px;background:var(--field);border:1px solid var(--line);border-radius:6px;overflow:hidden;animation:pop .22s ease-out}
+.vframe-preview img{width:100%;height:100%;object-fit:cover;display:block}
+.vframe-preview button{position:absolute;top:6px;right:6px;width:24px;height:24px;border-radius:50%;border:0;background:var(--deep);color:#fff;font-size:14px;line-height:24px;padding:0}
+.vframe-preview button:hover{background:var(--bad)}
+.vstage{gap:14px}
+.vplayer{position:relative;width:min(100%,960px);aspect-ratio:16/9;background:var(--deep);border-radius:var(--r-l);overflow:hidden;box-shadow:var(--shadow)}
+.vplayer video{display:block;width:100%;height:100%;background:#000;object-fit:contain}
+.vplaceholder{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;text-align:center;padding:24px;color:#9fb4c4;background:
+  radial-gradient(110% 90% at 20% 10%,rgba(98,168,212,.32),transparent 62%),
+  linear-gradient(155deg,#123f61,#071a28)}
+.vplaceholder strong{font-size:18px;color:#eaf3f8;font-weight:750}
+.vnotice{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:24px;text-align:center;background:var(--deep);color:#d7e5ee}
+.vnotice strong{font-size:17px;color:#fff}
+.vnotice a{color:var(--sun);text-underline-offset:3px}
+.vprog{width:min(100%,960px);display:flex;flex-direction:column;gap:7px}
+.vbar{height:8px;background:var(--line);border-radius:99px;overflow:hidden}
+.vbar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--wash),var(--sun));border-radius:inherit;transition:width .35s var(--ease)}
+.vpline{display:flex;justify-content:space-between;gap:12px;font-size:13px}
+.vpline .what{font-weight:650}
+.vpline .time{color:var(--muted)}
+.vresult{width:min(100%,960px);display:flex;gap:12px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap}
+.vresult .txt{flex:1;min-width:240px}
+.vresult .p{font-size:13.5px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.vresult .m{font-size:12px;color:var(--muted);margin-top:3px;display:flex;flex-wrap:wrap;gap:4px 14px}
+.vresult .btns{display:flex;gap:6px;flex-wrap:wrap}
+.vhistory{gap:9px}
+.vthumb{flex:none;position:relative;height:78px;min-width:138px;border:2px solid transparent;border-radius:5px;background:var(--field);padding:0;overflow:hidden;display:flex;align-items:stretch;text-align:left;transition:border-color var(--in) var(--ease),transform var(--in) var(--ease)}
+.vthumb[aria-current=true]{border-color:var(--sun)}
+.vthumb:hover{transform:translateY(-2px)}
+.vthumb-pic{position:relative;width:96px;flex:none;display:flex;align-items:center;justify-content:center;background:var(--deep);color:#d7e5ee;overflow:hidden}
+.vthumb-pic img{width:100%;height:100%;object-fit:cover;display:block}
+.vthumb-pic b{font-size:22px;font-weight:500;transform:translateX(2px)}
+.vthumb-meta{display:flex;flex-direction:column;justify-content:center;gap:2px;padding:6px 8px;font-size:11.5px;color:var(--muted);min-width:0}
+.vthumb-meta strong{font-size:12px;color:var(--ink);font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:90px}
+
 #viewer{position:fixed;inset:0;background:rgba(4,18,29,.94);display:none;z-index:9;overflow:auto;cursor:zoom-out}
 #viewer.on{display:block;animation:fade .18s ease-out}
 #viewer img{display:block;margin:auto;max-width:100vw;max-height:100vh;position:absolute;inset:0}
@@ -188,11 +225,14 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
   .act{position:sticky;bottom:0;z-index:2}
   .stage{min-height:70vh}
   .bar{justify-content:flex-start;flex-wrap:wrap;gap:6px 16px}
+  .vplayer,.vprog,.vresult{width:100%}
+  .vstage{padding-left:16px;padding-right:16px}
+  .vhistory{padding-left:16px;padding-right:16px}
 }
 </style>
 </head>
 <body>
-<div class="app">
+<div class="app" id="imageApp">
 <aside class="side">
   <div class="brand"><h1>axdiffusion</h1><span class="model" id="model"></span></div>
   <div class="form">
@@ -284,6 +324,87 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
   <div class="strip" id="strip"></div>
 </main>
 </div>
+
+<div class="app" id="videoApp" hidden>
+<aside class="side">
+  <div class="brand"><h1>axdiffusion</h1><span class="model" id="vModel"></span></div>
+  <div class="form">
+    <div class="field">
+      <div class="name"><span>模式</span><span class="aux">固定 16:9 横屏</span></div>
+      <div class="chips" id="vModes">
+        <button class="chip" type="button" data-mode="txt2video" aria-pressed="true">文生视频</button>
+        <button class="chip" type="button" data-mode="img2video" aria-pressed="false">首帧生视频</button>
+        <button class="chip" type="button" data-mode="ref2video" aria-pressed="false" hidden>参考图生视频</button>
+      </div>
+      <div class="vmode-note" id="vModeNote">用文字描述画面，同时生成声音。</div>
+    </div>
+
+    <div class="field" id="vFrameField" hidden>
+      <div class="name"><span>首帧图</span><span class="aux">一张</span></div>
+      <div class="vframe-preview" id="vFramePreview" hidden>
+        <img id="vFrameImg" alt="首帧预览">
+        <button id="vFrameClear" type="button" title="清除首帧图" aria-label="清除首帧图">×</button>
+      </div>
+      <div class="drop" id="vDrop" tabindex="0" role="button">拖入、粘贴或点击选择一张首帧图</div>
+      <input id="vFile" type="file" accept="image/*" hidden>
+      <div class="note">不是 16:9 的图会居中裁成 16:9；生成的视频从这张图开始。</div>
+    </div>
+
+    <div class="field" id="vRefField" hidden>
+      <div class="name"><span>参考图</span><span class="aux">1–3 张，按顺序</span></div>
+      <div class="refs" id="vRefs"></div>
+      <div class="drop" id="vRefDrop" tabindex="0" role="button">拖入、粘贴或点击选择参考图（最多 3 张）</div>
+      <input id="vRefFiles" type="file" accept="image/*" multiple hidden>
+      <div class="note">每张图保持比例缩放到短边 768；上传顺序就是第 1、2、3 张参考图的顺序。</div>
+    </div>
+
+    <div class="field">
+      <div class="name"><label for="vPrompt">画面描述</label><span class="aux">中英文都可以</span></div>
+      <textarea id="vPrompt" placeholder="描述画面、动作、镜头和声音。写得越具体，结果越接近你想的"></textarea>
+    </div>
+
+    <div class="field">
+      <div class="name"><label for="vPreset">预设</label><span class="aux" id="vEstimate"></span></div>
+      <select id="vPreset" aria-label="视频预设"></select>
+      <div class="note">24 fps，带立体声音频。步数已按预设固定。</div>
+    </div>
+
+    <div class="field">
+      <div class="name"><label for="vSeed">种子</label><span class="aux">留空随机</span></div>
+      <input id="vSeed" type="number" min="0" step="1" placeholder="留空随机，或填一个整数">
+    </div>
+  </div>
+  <div class="act">
+    <button class="go" id="vGo" type="button">生成视频</button>
+    <div class="note" id="vEta">Ctrl + Enter 也可以开始</div>
+  </div>
+</aside>
+
+<main class="main">
+  <div class="bar"><span><i class="dot" id="vDot"></i><span id="vStatus">连接中</span></span><span id="vQueue"></span></div>
+  <div class="stage vstage">
+    <div class="vplayer" id="vPlayer">
+      <div class="vplaceholder" id="vPlaceholder"><strong>还没有视频</strong><span>在左边选择预设、写一段描述，然后开始生成</span></div>
+      <video id="vVideo" controls playsinline hidden></video>
+      <div class="vnotice" id="vNotice" hidden>
+        <strong>此视频为 AVI 格式，请下载后播放</strong>
+        <a id="vNoticeDl" href="#" download>下载视频文件</a>
+      </div>
+    </div>
+    <div class="vprog" id="vProgress" hidden>
+      <div class="vbar"><i id="vBar"></i></div>
+      <div class="vpline"><span class="what" id="vStageName">准备中</span><span class="time" id="vElapsed"></span></div>
+    </div>
+    <div class="vresult" id="vResult" hidden>
+      <div class="txt"><div class="p" id="vPromptOut"></div><div class="m" id="vMeta"></div></div>
+      <div class="btns"><a class="ghost" id="vDownload" download style="text-decoration:none;color:inherit">下载视频</a></div>
+    </div>
+    <div class="msg" id="vMsg" role="alert"></div>
+  </div>
+  <div class="strip vhistory" id="vHistory" hidden></div>
+</main>
+</div>
+
 <div id="viewer"><img alt=""><span class="tip">点击切换原始大小，Esc 关闭</span></div>
 
 <script>
@@ -711,6 +832,410 @@ async function loadLoras(){
 }
 count(); drawSizes(); drawRefs(); health(); loadLoras(); setInterval(health, 10000);
 addEventListener('resize', () => fitFrame());
+</script>
+<script>
+(() => {
+  'use strict';
+  const $ = s => document.querySelector(s);
+  const app = $('#videoApp');
+  if (!app) return;
+
+  const STAGE_NAMES = {
+    text_encoder: '文本编码', text_refiner: '文本编码', keyframe: '首帧编码', reference: '参考图编码', noise: '去噪',
+    denoise: '去噪', vae: '视频解码', audio_vae: '音频解码', done: '封装'
+  };
+  const ESTIMATES = {'480|3': [70, 100], '480|5': [170, 170], '768|5': [540, 540]};
+  const V = {mode: 'txt2video', tasks: [], presets: [], preset: null, frame: null, refs: [], running: false,
+             lastProgress: 0, timer: 0, t0: 0, items: [], current: null};
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const secs = s => {
+    s = Math.max(0, Number(s) || 0);
+    if (s < 60) return Math.round(s) + ' 秒';
+    const m = Math.floor(s / 60), r = Math.round(s % 60);
+    return r ? m + ' 分 ' + r + ' 秒' : m + ' 分钟';
+  };
+  const presetKey = p => p.width + 'x' + p.height + '|' + p.duration_seconds;
+  const presetText = p => Math.min(p.width, p.height) + 'p ' + Number(p.duration_seconds) + ' 秒';
+  const estimate = p => {
+    // Ref2VA has not been timed on the board yet (extra ViT + per-image VAE
+    // passes), so do not show an estimate derived from another task.
+    if (V.mode === 'ref2video') return '';
+    const e = ESTIMATES[Math.min(p.width, p.height) + '|' + Number(p.duration_seconds)];
+    if (!e) return '';
+    return '约 ' + secs(V.mode === 'txt2video' ? e[0] : e[1]);
+  };
+  const setMsg = (text, calm) => {
+    const m = $('#vMsg'); m.textContent = text || '';
+    m.classList.toggle('on', !!text); m.classList.toggle('calm', !!calm);
+  };
+  const setPlaceholder = (title, text) => {
+    const p = $('#vPlaceholder'); p.replaceChildren(Object.assign(document.createElement('strong'), {textContent: title}),
+      Object.assign(document.createElement('span'), {textContent: text}));
+    p.hidden = false; $('#vVideo').hidden = true; $('#vNotice').hidden = true;
+  };
+
+  function drawModes(){
+    [...$('#vModes').children].forEach(b => {
+      const ok = !V.tasks.length || V.tasks.includes(b.dataset.mode);
+      b.hidden = !ok;
+      b.setAttribute('aria-pressed', b.dataset.mode === V.mode);
+    });
+    $('#vFrameField').hidden = V.mode !== 'img2video';
+    $('#vRefField').hidden = V.mode !== 'ref2video';
+    $('#vModeNote').textContent = V.mode === 'img2video' ? '从上传的首帧图开始生成，同时生成声音。'
+      : V.mode === 'ref2video' ? '用 1–3 张参考图描述人物、物体或场景，按上传顺序送入模型。'
+      : '用文字描述画面，同时生成声音。';
+    drawPresets();
+    $('#vGo').textContent = V.mode === 'img2video' ? '从首帧生成视频'
+      : V.mode === 'ref2video' ? '用参考图生成视频' : '生成视频';
+  }
+
+  function drawPresets(){
+    const sel = $('#vPreset');
+    sel.replaceChildren(...V.presets.map(p => {
+      const opt = document.createElement('option');
+      opt.value = presetKey(p);
+      const est = estimate(p);
+      opt.textContent = presetText(p) + (est ? ' · ' + est : '');
+      return opt;
+    }));
+    if (!V.presets.length) {
+      const opt = document.createElement('option'); opt.textContent = '服务端没有可用预设'; opt.value = '';
+      sel.appendChild(opt); sel.disabled = true; $('#vGo').disabled = true;
+    } else {
+      sel.disabled = false; $('#vGo').disabled = V.running;
+    }
+    const saved = V.preset && V.presets.find(p => presetKey(p) === presetKey(V.preset));
+    V.preset = saved || V.presets[0] || null;
+    if (V.preset) sel.value = presetKey(V.preset);
+    const est = V.preset && estimate(V.preset);
+    $('#vEstimate').textContent = est ? '预计耗时 ' + est : '';
+  }
+
+  function setFrame(dataUrl){
+    V.frame = dataUrl || null;
+    $('#vFramePreview').hidden = !V.frame;
+    if (V.frame) $('#vFrameImg').src = V.frame;
+    $('#vDrop').hidden = !!V.frame;
+  }
+  const readUrl = f => new Promise((ok, bad) => {
+    const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = bad; r.readAsDataURL(f);
+  });
+  async function addFrame(files){
+    const f = [...files].find(x => x.type && x.type.startsWith('image/'));
+    if (!f) return;
+    setFrame(await readUrl(f));
+    setMsg('');
+  }
+
+  function drawRefs(){
+    const box = $('#vRefs');
+    box.replaceChildren(...V.refs.map((url, i) => {
+      const item = document.createElement('div'); item.className = 'ref';
+      const img = document.createElement('img'); img.src = url; img.alt = '参考图 ' + (i + 1);
+      const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = '×';
+      rm.title = '移除参考图 ' + (i + 1); rm.setAttribute('aria-label', rm.title);
+      rm.onclick = () => { V.refs.splice(i, 1); drawRefs(); };
+      item.append(img, rm); return item;
+    }));
+    $('#vRefDrop').hidden = V.refs.length >= 3;
+  }
+  async function addRefs(files){
+    const picked = [...files].filter(x => x.type && x.type.startsWith('image/'));
+    if (!picked.length) return;
+    for (const f of picked) {
+      if (V.refs.length >= 3) break;
+      V.refs.push(await readUrl(f));
+    }
+    drawRefs();
+    if (V.refs.length >= 3 && picked.length > 3) setMsg('最多使用 3 张参考图，多余的已忽略', true);
+    else setMsg('');
+  }
+
+  function fmtTime(j){
+    if (V.running) return '已用 ' + secs((performance.now() - V.t0) / 1000);
+    if (j && j.elapsed_seconds != null) return '总耗时 ' + secs(j.elapsed_seconds);
+    return '';
+  }
+  function stageText(j){
+    if (j.status === 'queued') return '排队中';
+    const name = STAGE_NAMES[j.stage] || '处理中';
+    const d = j.progress_detail || {};
+    if (j.stage === 'noise') return name + ' 0/4';
+    if (j.stage === 'denoise' && d.total) return name + ' ' + Math.max(0, Math.min(d.total, d.step || 0)) + '/' + d.total;
+    return name;
+  }
+  function showProgress(j){
+    $('#vProgress').hidden = false;
+    $('#vResult').hidden = true;
+    const p = Math.max(V.lastProgress, Math.min(100, Number(j.progress) || 0));
+    V.lastProgress = p;
+    $('#vBar').style.width = p + '%';
+    $('#vStageName').textContent = stageText(j) + (p ? ' · ' + Math.round(p) + '%' : '');
+    $('#vElapsed').textContent = fmtTime(j);
+  }
+  function startClock(){
+    clearInterval(V.timer);
+    V.timer = setInterval(() => { if (V.running) $('#vElapsed').textContent = fmtTime(null); }, 250);
+  }
+  function stopClock(){ clearInterval(V.timer); V.timer = 0; }
+
+  function parseSize(text){
+    const m = /^(\d+)x(\d+)$/.exec(text || '');
+    return m ? [+m[1], +m[2]] : [0, 0];
+  }
+  function normalizeJob(j){
+    const [w, h] = parseSize(j.size);
+    return {
+      id: j.id, prompt: j.prompt || '', url: j.url || ('/v1/videos/' + encodeURIComponent(j.id) + '/content'),
+      content_type: j.content_type || '', seed: j.seed, elapsed_seconds: j.elapsed_seconds,
+      width: w, height: h, duration_seconds: j.seconds, created_at: j.created_at || 0, poster: ''
+    };
+  }
+  function isMp4(item){ return /^video\/mp4\b/i.test(item.content_type || ''); }
+  function fileExt(item){ return isMp4(item) ? 'mp4' : 'avi'; }
+
+  function downloadLink(item){
+    const name = 'axdiffusion_video_' + (item.seed == null ? item.id : item.seed) + '.' + fileExt(item);
+    $('#vDownload').href = item.url; $('#vDownload').download = name;
+    $('#vNoticeDl').href = item.url; $('#vNoticeDl').download = name;
+  }
+  function showItem(item, fresh){
+    V.current = item;
+    $('#vPlaceholder').hidden = true;
+    setMsg('');
+    $('#vProgress').hidden = false;
+    V.lastProgress = 100;
+    $('#vBar').style.width = '100%';
+    $('#vStageName').textContent = '封装 · 100%';
+    $('#vElapsed').textContent = item.elapsed_seconds != null ? '总耗时 ' + secs(item.elapsed_seconds) : '';
+    $('#vResult').hidden = false;
+    $('#vPromptOut').textContent = item.prompt || '历史视频';
+    $('#vPromptOut').hidden = !item.prompt;
+    const meta = [];
+    if (item.width) meta.push(item.width + ' × ' + item.height);
+    if (item.duration_seconds) meta.push(Number(item.duration_seconds).toFixed(item.duration_seconds % 1 ? 2 : 0) + ' 秒');
+    meta.push('24 fps', '立体声');
+    if (item.seed != null) meta.push('种子 ' + item.seed);
+    if (item.elapsed_seconds != null) meta.push('用时 ' + secs(item.elapsed_seconds));
+    $('#vMeta').replaceChildren(...meta.map(x => {
+      const s = document.createElement('span'); s.textContent = x; return s;
+    }));
+    downloadLink(item);
+    const video = $('#vVideo');
+    if (isMp4(item)) {
+      $('#vNotice').hidden = true; video.hidden = false;
+      if (video.src !== new URL(item.url, location.href).href) { video.src = item.url; video.load(); }
+      if (fresh) video.play().catch(() => {});
+    } else {
+      video.pause(); video.hidden = true; video.removeAttribute('src'); video.load();
+      $('#vNotice').hidden = false;
+    }
+    drawHistory();
+  }
+
+  function drawHistory(){
+    const box = $('#vHistory');
+    box.hidden = !V.items.length;
+    box.replaceChildren(...V.items.map(item => {
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'vthumb';
+      b.setAttribute('aria-current', V.current && V.current.id === item.id);
+      const pic = document.createElement('span'); pic.className = 'vthumb-pic';
+      if (item.poster) {
+        const img = document.createElement('img'); img.src = item.poster; img.alt = ''; pic.appendChild(img);
+      } else {
+        const play = document.createElement('b'); play.textContent = '▶'; pic.appendChild(play);
+      }
+      const meta = document.createElement('span'); meta.className = 'vthumb-meta';
+      const title = document.createElement('strong');
+      title.textContent = item.width ? item.width + '×' + item.height : '视频';
+      const line = document.createElement('span');
+      line.textContent = item.seed == null ? '种子随机' : '种子 ' + item.seed;
+      meta.append(title, line);
+      b.append(pic, meta);
+      b.title = item.prompt || ('种子 ' + item.seed);
+      b.onclick = () => showItem(item, false);
+      return b;
+    }));
+  }
+  function addHistory(item){
+    V.items = V.items.filter(x => x.id !== item.id);
+    V.items.unshift(item);
+    if (V.items.length > 20) V.items.length = 20;
+  }
+
+  async function refreshHealth(){
+    try {
+      const r = await fetch('/health', {cache: 'no-store'});
+      if (!r.ok) throw new Error('健康检查失败');
+      const h = await r.json();
+      if (V.running) return h;
+      $('#vDot').className = h.queued ? 'dot busy' : 'dot';
+      $('#vStatus').textContent = h.queued ? '服务端有其他任务在排队' : '空闲，可以生成';
+      $('#vQueue').textContent = h.queued ? '等待 ' + h.queued + ' 个任务' : '';
+      return h;
+    } catch (e) {
+      if (!V.running) { $('#vDot').className = 'dot down'; $('#vStatus').textContent = '连不上服务'; }
+      return null;
+    }
+  }
+
+  async function loadHistory(){
+    try {
+      const r = await fetch('/v1/videos', {cache: 'no-store'});
+      if (!r.ok) return;
+      const d = await r.json();
+      const items = (d.data || []).filter(j => j.status === 'completed').map(normalizeJob)
+        .sort((a, b) => (b.created_at || 0) - (a.created_at || 0));
+      items.forEach(item => { if (!V.items.some(x => x.id === item.id)) V.items.push(item); });
+      drawHistory();
+    } catch (e) {}
+  }
+
+  async function responseError(r, data){
+    if (data && data.error && data.error.message) return data.error.message;
+    try { return (await r.text()) || ('请求失败（HTTP ' + r.status + '）'); }
+    catch (e) { return '请求失败（HTTP ' + r.status + '）'; }
+  }
+
+  async function generate(){
+    if (V.running) return;
+    const prompt = $('#vPrompt').value.trim();
+    if (!prompt) { setMsg('先写一段画面描述'); $('#vPrompt').focus(); return; }
+    if (!V.preset) { setMsg('服务端没有可用的视频预设'); return; }
+    if (V.mode === 'img2video' && !V.frame) { setMsg('首帧生视频需要先选择一张首帧图'); $('#vDrop').focus(); return; }
+    if (V.mode === 'ref2video' && (V.refs.length < 1 || V.refs.length > 3)) {
+      setMsg('参考图生视频需要 1–3 张参考图'); $('#vRefDrop').focus(); return;
+    }
+
+    V.running = true; V.lastProgress = 0; V.t0 = performance.now();
+    $('#vGo').disabled = true; $('#vGo').textContent = '生成中…';
+    $('#vPreset').disabled = true; $('#vSeed').disabled = true;
+    $('#vDot').className = 'dot busy'; $('#vStatus').textContent = '生成中';
+    $('#vProgress').hidden = false; $('#vResult').hidden = true; $('#vNotice').hidden = true;
+    $('#vBar').style.width = '0%'; $('#vStageName').textContent = '准备中'; $('#vElapsed').textContent = '已用 0 秒';
+    $('#vVideo').pause(); setPlaceholder('正在生成', '完成后会在这里播放，可以留在这个页面等待');
+    setMsg(''); startClock();
+
+    try {
+      const seedText = $('#vSeed').value.trim();
+      const conditions = V.mode === 'img2video'
+        ? [{type: 'image', role: 'keyframe', frame_index: 0, uri: V.frame}]
+        : V.mode === 'ref2video' ? V.refs.map(uri => ({type: 'image', role: 'reference', uri})) : [];
+      const body = {
+        task: V.mode, prompt, conditions,
+        target: {short_edge: Math.min(V.preset.width, V.preset.height), aspect_ratio: '16:9',
+                 duration_seconds: Number(V.preset.duration_seconds)},
+        steps: 4
+      };
+      if (seedText !== '') body.seed = Number(seedText);
+      const sub = await fetch('/v1/videos', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      let data = null;
+      try { data = await sub.json(); } catch (e) {}
+      if (!sub.ok) throw new Error(await responseError(sub, data));
+      if (!data || !data.id) throw new Error('服务端没有返回任务编号');
+      const id = data.id;
+      showProgress(data);
+      for (;;) {
+        await sleep(900);
+        const r = await fetch('/v1/videos/' + encodeURIComponent(id), {cache: 'no-store'});
+        let j = null;
+        try { j = await r.json(); } catch (e) {}
+        if (!r.ok) throw new Error(await responseError(r, j));
+        if (j.status === 'completed') {
+          V.lastProgress = 100; $('#vBar').style.width = '100%'; $('#vStageName').textContent = '封装 · 100%';
+          stopClock();
+          $('#vElapsed').textContent = j.elapsed_seconds != null ? '总耗时 ' + secs(j.elapsed_seconds) : fmtTime(null);
+          const item = normalizeJob(j); item.prompt = prompt;
+          addHistory(item); showItem(item, true);
+          break;
+        }
+        if (j.status === 'failed' || j.status === 'cancelled') {
+          const msg = j.error && j.error.message ? j.error.message : (j.status === 'cancelled' ? '任务已取消' : '生成失败');
+          throw new Error(msg);
+        }
+        showProgress(j);
+      }
+    } catch (e) {
+      stopClock();
+      const msg = String(e && e.message || e);
+      const friendly = /Failed to fetch|NetworkError/i.test(msg) ? '连不上服务，请确认服务仍在运行。' : msg;
+      setMsg('没有生成成功：' + friendly);
+      $('#vProgress').hidden = true;
+      setPlaceholder('生成失败', '修改参数后可以重新生成');
+    } finally {
+      V.running = false; stopClock();
+      $('#vGo').disabled = V.presets.length === 0;
+      $('#vPreset').disabled = V.presets.length === 0; $('#vSeed').disabled = false;
+      drawModes();
+      refreshHealth();
+    }
+  }
+
+  $('#vModes').onclick = e => {
+    const b = e.target.closest('button[data-mode]'); if (!b || V.running) return;
+    V.mode = b.dataset.mode; drawModes();
+  };
+  $('#vPreset').onchange = e => {
+    V.preset = V.presets.find(p => presetKey(p) === e.target.value) || null;
+    const est = V.preset && estimate(V.preset);
+    $('#vEstimate').textContent = est ? '预计耗时 ' + est : '';
+  };
+  $('#vSeed').oninput = () => { if ($('#vSeed').value && !/^\d+$/.test($('#vSeed').value)) setMsg('种子需要是非负整数，留空则随机'); else setMsg(''); };
+  $('#vGo').onclick = generate;
+  $('#vDrop').onclick = () => $('#vFile').click();
+  $('#vDrop').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#vFile').click(); } };
+  $('#vFile').onchange = e => { addFrame(e.target.files).catch(() => setMsg('读取首帧图失败')); e.target.value = ''; };
+  ['dragenter', 'dragover'].forEach(t => $('#vDrop').addEventListener(t, e => { e.preventDefault(); $('#vDrop').classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(t => $('#vDrop').addEventListener(t, e => { e.preventDefault(); $('#vDrop').classList.remove('over'); }));
+  $('#vDrop').addEventListener('drop', e => addFrame(e.dataTransfer.files).catch(() => setMsg('读取首帧图失败')));
+  $('#vFrameClear').onclick = () => setFrame(null);
+  $('#vRefDrop').onclick = () => $('#vRefFiles').click();
+  $('#vRefDrop').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#vRefFiles').click(); } };
+  $('#vRefFiles').onchange = e => { addRefs(e.target.files).catch(() => setMsg('读取参考图失败')); e.target.value = ''; };
+  ['dragenter', 'dragover'].forEach(t => $('#vRefDrop').addEventListener(t, e => { e.preventDefault(); $('#vRefDrop').classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(t => $('#vRefDrop').addEventListener(t, e => { e.preventDefault(); $('#vRefDrop').classList.remove('over'); }));
+  $('#vRefDrop').addEventListener('drop', e => addRefs(e.dataTransfer.files).catch(() => setMsg('读取参考图失败')));
+  document.addEventListener('paste', e => {
+    if ((V.mode !== 'img2video' && V.mode !== 'ref2video') || V.running) return;
+    const fs = [...((e.clipboardData && e.clipboardData.files) || [])];
+    if (!fs.length) return;
+    e.preventDefault();
+    if (V.mode === 'img2video') addFrame(fs).catch(() => setMsg('读取首帧图失败'));
+    else addRefs(fs).catch(() => setMsg('读取参考图失败'));
+  });
+  document.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !V.running) generate();
+  });
+  $('#vVideo').addEventListener('loadeddata', () => {
+    if (!V.current || V.current.poster) return;
+    try {
+      const v = $('#vVideo'), c = document.createElement('canvas');
+      c.width = 160; c.height = Math.max(1, Math.round(160 * v.videoHeight / Math.max(1, v.videoWidth)));
+      c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+      V.current.poster = c.toDataURL('image/jpeg', .72); drawHistory();
+    } catch (e) {}
+  });
+  addEventListener('resize', () => { if (!$('#vVideo').hidden) $('#vVideo').style.objectFit = 'contain'; });
+
+  async function boot(){
+    const h = await refreshHealth();
+    if (!h || h.arch !== 'minimax-h3-video') return;
+    $('#imageApp').hidden = true;
+    app.hidden = false;
+    document.title = 'axdiffusion 视频';
+    $('#vModel').textContent = h.model || '';
+    V.tasks = h.tasks || [];
+    if (!V.tasks.includes(V.mode)) V.mode = ['ref2video', 'img2video', 'txt2video'].find(t => V.tasks.includes(t)) || V.mode;
+    V.presets = (h.presets || []).filter(p => p.ready !== false && p.width > 0 && p.height > 0)
+      .map(p => ({name: p.name || '', width: +p.width, height: +p.height, duration_seconds: +p.duration_seconds}));
+    drawRefs();
+    drawModes();
+    await loadHistory();
+    setInterval(refreshHealth, 15000);
+  }
+  boot();
+})();
 </script>
 </body>
 </html>

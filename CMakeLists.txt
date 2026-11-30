@@ -22,6 +22,18 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DI
 # libaxcl_rt.so is itself C++ and uses the system libstdc++.so. Linking a second, static copy into the program makes
 # the two share template code and allocations across copies, so the shared runtime is the default.
 option(AXD_STATIC_LIBSTDCXX "Link libstdc++/libgcc statically (not recommended)" OFF)
+# Backend of the NPU wrapper: "axcl" (AXCL host runtime, the default) or "native" (ax_engine on the chip itself).
+set(AXD_BACKEND "axcl" CACHE STRING "NPU backend: axcl or native")
+set(AX_SDK_ROOT "" CACHE PATH "Board SDK root for the native backend (contains include/ax_engine_api.h and lib/)")
+option(AXD_BUILD_TESTS "Build host-only unit tests (no AXCL SDK required)" OFF)
+# A native x86 build has no compatible AXCL runtime to link, so the app targets
+# are cross-compiled for the board.  Keep them out of the host-test configuration
+# unless explicitly requested; tests never link axdcore.
+set(AXD_BUILD_APPS_DEFAULT ON)
+if(AXD_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
+  set(AXD_BUILD_APPS_DEFAULT OFF)
+endif()
+option(AXD_BUILD_APPS "Build axdiffusion-cli and axdiffusion-server" ${AXD_BUILD_APPS_DEFAULT})
 
 file(GLOB AXD_SOURCES CONFIGURE_DEPENDS
   src/runtime/*.cpp
@@ -29,31 +41,72 @@ file(GLOB AXD_SOURCES CONFIGURE_DEPENDS
   src/models/*.cpp
   src/models/*/*.cpp
   src/server/*.cpp)
+if(AXD_BACKEND STREQUAL "native")
+  list(FILTER AXD_SOURCES EXCLUDE REGEX "runtime/npu\\.cpp$")
+else()
+  list(FILTER AXD_SOURCES EXCLUDE REGEX "runtime/npu_native\\.cpp$")
+endif()
 add_library(axdcore STATIC ${AXD_SOURCES} third_party/unicode.cpp third_party/unicode-data.cpp)
 target_include_directories(axdcore PUBLIC
   src/runtime
   src/components/tokenizer src/components/text_qwen src/components/dit_h3 src/components/lora src/components/vae_image src/components/vision_qwen
-  src/models src/models/minimax_h3_image
+  src/components/video_host src/components/vae_sol src/components/audio_bigvgan
+  src/models src/models/minimax_h3_image src/models/minimax_h3_video
   src/server ${CMAKE_BINARY_DIR}/gen
-  third_party ${AXCL_ROOT}/include)
-target_link_directories(axdcore PUBLIC ${AXCL_ROOT}/lib)
-target_link_libraries(axdcore PUBLIC axcl_rt pthread ${CMAKE_DL_LIBS})
+  third_party)
+if(AXD_BACKEND STREQUAL "native")
+  target_include_directories(axdcore PUBLIC ${AX_SDK_ROOT}/include)
+  target_link_directories(axdcore PUBLIC ${AX_SDK_ROOT}/lib)
+  target_link_libraries(axdcore PUBLIC ax_engine ax_sys pthread ${CMAKE_DL_LIBS})
+  set(AXD_RUNTIME_LIB_DIR "/opt/lib")
+  set(AXD_LINK_LIB_DIR "${AX_SDK_ROOT}/lib")
+else()
+  target_include_directories(axdcore PUBLIC ${AXCL_ROOT}/include)
+  target_link_directories(axdcore PUBLIC ${AXCL_ROOT}/lib)
+  target_link_libraries(axdcore PUBLIC axcl_rt pthread ${CMAKE_DL_LIBS})
+  set(AXD_RUNTIME_LIB_DIR "${AXCL_RUNTIME_DIR}")
+  set(AXD_LINK_LIB_DIR "${AXCL_ROOT}/lib")
+endif()
 if(CMAKE_CROSSCOMPILING)
-  # libaxcl_rt.so depends on other SDK libraries that only need to resolve on the board.
-  target_link_options(axdcore PUBLIC -Wl,-rpath-link,${AXCL_ROOT}/lib -Wl,--allow-shlib-undefined)
+  # The SDK libraries depend on other board libraries that only need to resolve on the board.
+  target_link_options(axdcore PUBLIC -Wl,-rpath-link,${AXD_LINK_LIB_DIR} -Wl,--allow-shlib-undefined)
 endif()
 
-foreach(tool axdiffusion-cli axdiffusion-server)
-  string(REPLACE "-" "_" src ${tool})
-  add_executable(${tool} tools/${src}.cpp)
-  target_link_libraries(${tool} axdcore)
-  if(AXD_STATIC_LIBSTDCXX)
-    target_link_libraries(${tool} -static-libstdc++ -static-libgcc)
-  endif()
-  if(CMAKE_CROSSCOMPILING)
-    set_target_properties(${tool} PROPERTIES SKIP_BUILD_RPATH ON LINK_FLAGS "-Wl,-rpath,${AXCL_RUNTIME_DIR}")
-  else()
-    set_target_properties(${tool} PROPERTIES BUILD_RPATH "${AXCL_ROOT}/lib" INSTALL_RPATH "${AXCL_ROOT}/lib")
-  endif()
-endforeach()
-install(TARGETS axdiffusion-cli axdiffusion-server RUNTIME DESTINATION bin)
+if(AXD_BUILD_APPS)
+  foreach(tool axdiffusion-cli axdiffusion-server)
+    string(REPLACE "-" "_" src ${tool})
+    add_executable(${tool} tools/${src}.cpp)
+    target_link_libraries(${tool} axdcore)
+    if(AXD_STATIC_LIBSTDCXX)
+      target_link_libraries(${tool} -static-libstdc++ -static-libgcc)
+    endif()
+    if(CMAKE_CROSSCOMPILING)
+      set_target_properties(${tool} PROPERTIES SKIP_BUILD_RPATH ON LINK_FLAGS "-Wl,-rpath,${AXD_RUNTIME_LIB_DIR}")
+    else()
+      set_target_properties(${tool} PROPERTIES BUILD_RPATH "${AXD_LINK_LIB_DIR}" INSTALL_RPATH "${AXD_LINK_LIB_DIR}")
+    endif()
+  endforeach()
+  install(TARGETS axdiffusion-cli axdiffusion-server RUNTIME DESTINATION bin)
+endif()
+
+if(AXD_BUILD_TESTS)
+  enable_testing()
+  add_executable(axd_host_tests
+    tests/test_video_host.cpp
+    src/runtime/common.cpp
+    src/runtime/image_io.cpp
+    src/runtime/model_dir.cpp
+    src/runtime/random.cpp
+    src/runtime/safetensors.cpp
+    src/components/tokenizer/tokenizer.cpp
+    src/models/minimax_h3_image/edit_host.cpp
+    third_party/unicode.cpp
+    third_party/unicode-data.cpp
+    src/components/video_host/video_host.cpp)
+  target_include_directories(axd_host_tests PRIVATE
+    src/runtime src/components/video_host src/components/tokenizer src/models/minimax_h3_image third_party)
+  target_compile_definitions(axd_host_tests PRIVATE
+    AXD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data/video_host_ref.json"
+    AXD_REF2VA_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data/ref2va")
+  add_test(NAME host_math COMMAND axd_host_tests)
+endif()

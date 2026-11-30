@@ -95,7 +95,7 @@ private:
     std::vector<Pending> pending_;
     std::map<std::string, Buf> entries_;
     size_t total_ = 0;
-    DeviceBuffer storage_;
+    std::vector<DeviceBuffer> storage_;  // one block (AXCL) or several (native)
 };
 
 // Allocate every bank, then copy all pending sources with `threads` workers (<= 64 MB per job). Weight files are

@@ -35,15 +35,27 @@ src/runtime/           与模型无关：NPU 设备/内存、AXModel 调用、�
 | 分词器 | Qwen BPE（tokenizer.json，与 HF 逐 id 一致） | SentencePiece（T5 等） |
 | 文本编码器 | Qwen3-VL 前 N 层，分页 KV（256/页），视觉 token + deepstack | T5-XXL、CLIP |
 | 视觉编码器 | Qwen3-VL ViT（编辑参考图） | — |
-| DiT 运行器 | 块循环、序列档位自动发现、多时间步 AdaLN、参考 token 冻结、LoRA 支路 | 其它 DiT（MMDiT 双流等）按块 ABI 描述接入 |
+| DiT 运行器 | 图像/视频两种形状：块循环、序列档位自动发现、多时间步 AdaLN、参考 token 冻结、LoRA 支路；视频版另有双输出头和视频/音频双流采样 | 其它 DiT（MMDiT 双流等）按块 ABI 描述接入 |
 | LoRA | diffusers/PEFT、ComfyUI、kohya；rank 拼接、rank 档位自动选择（64/128，manifest `dit-block-lora[-rN]`）、SVD 截断兜底、组合缓存 | 文本编码器 LoRA、DoRA |
-| VAE | 图像 2D ViT 解码（256 px 分块） | 图像 VAE 编码、3D 视频 VAE（时间+空间分块）、音频 VAE |
-| 调度器 | 6 步蒸馏固定 sigma + Euler（velocity） | flow-matching 标准步数、CFG、shift |
-| 媒体 IO | PNG/JPEG 输入、PNG 输出 | MP4（板载硬件 H.264/H.265 编码）+ 音频封装 |
+| VAE | 图像 2D ViT 解码/编码（256 px 分块；首帧与参考图也使用官方的重叠分块和 latent 融合）；Sol 3D 视频 VAE 解码（时间+空间分块）；BigVGAN 音频解码（200 步填充、42 步 halo、双声道） | 更多视频几何/硬件编码 |
+| 调度器 | 图像 6 步蒸馏固定 sigma + Euler（velocity）；视频 4/8 步 flow sigma（视频 shift 12、音频 shift 3，无 CFG）+ Euler | CFG、更多 shift/步数 |
+| 媒体 IO | PNG/JPEG 输入、PNG 输出；视频优先 ffmpeg 写 H.264+AAC MP4，找不到时退化为 MJPEG AVI + PCM WAV | 板载硬件 H.264/H.265 编码 |
 
 组件之间只通过设备缓冲区（`Buf`）和主机张量交换数据；每个组件有自己的 kernel 清单查询
 （`ModelDir::tiers(purpose, tag)`），按请求形状选最小可用档位。DiT 档位规则：有 `sequence_bounds` 输入的是运行时 kernel，
 接受 `padded - granule < used <= padded`（granule 取 manifest shape 中的 "granule N"，缺省 512）；没有的是静态 kernel，只用于编译时的固定形状。
+
+视频相关组件：
+
+| 组件 | 职责 |
+|---|---|
+| `video_host` | 纯主机数学：几何、packed 行布局、sigma/时间步分槽、combined/inverse 索引、位置/RoPE、patchify、Euler、Sol 窗口/ring 表、音频分块 |
+| `dit_h3` | 视频 DiT 50 块、AdaLN、异构 rank LoRA 旁路、双输出头 final、档位选择、token refiner |
+| `vae_sol` | Sol VAE 主机编排：band embed、全局 token、24 层 window/global attention、final 与帧输出 |
+| `audio_bigvgan` | BigVGAN prenet、7 级上采样、postnet、双声道分块解码 |
+
+这些主机函数都在 x86 上由 `AXD_BUILD_TESTS=ON` 的 `tests/test_video_host.cpp` 覆盖，
+不依赖 NPU SDK。
 
 ## 4. 模型插件
 
@@ -69,7 +81,8 @@ public:
 `axdiffusion-server --model DIR` 读取 `arch` 选插件，未知架构直接报错。一个进程只加载一个模型
 （NPU 内存有限）；多模型由多个进程/端口提供。
 
-计划中的插件：`minimax-h3-image`（txt2img、edit）、`minimax-h3`（视频：t2va、i2va、ref2va、fl2va，带音频）。
+已实现插件：`minimax-h3-image`（txt2img、edit）、`minimax-h3-video`
+（`txt2video`/`img2video`，即 T2VA / FL2VA，带音频；当前首帧条件只接受一张图）。
 
 ## 5. 任务与请求
 
@@ -105,8 +118,20 @@ struct Result { std::vector<Image> images; Video video; Audio audio; json timing
 
 ```
 src/runtime/        common, npu, safetensors, image_io, (video_io, audio_io)
-src/components/     tokenizer/, text_qwen/, vision_qwen/, dit/, lora/, vae_image/, vae_video/, scheduler/
-src/models/         minimax_h3_image/, minimax_h3/
+src/components/     tokenizer/, text_qwen/, vision_qwen/, dit_h3/, lora/, vae_image/, vae_sol/, audio_bigvgan/, video_host/
+src/models/         minimax_h3_image/, minimax_h3_video/
 src/server/         queue, api_openai, api_a1111, api_video, web_ui
 tools/              axdiffusion_cli.cpp, axdiffusion_server.cpp
 ```
+
+## 8. 分段调试钩子
+
+视频插件支持两个环境变量，用于板上分段对拍：
+
+- `AXD_DUMP_DIR=DIR`：把文本特征、关键帧条件、噪声、packed 输入、每步
+  `x`/AdaLN/索引/block 输出、最终 latent 和解码结果写成 safetensors。
+- `AXD_LOAD_<stage>=FILE`：从 safetensors 注入某个阶段的输入，跳过它前面的计算。
+  已支持 `text_hidden`、`keyframe_latent`、`keyframe_cond_rows`、`video_noise`、
+  `audio_noise`、`packed_hidden`、`final_video_latent`、`final_audio_latent`。
+
+这两个钩子只影响视频插件，不改变图像路径。

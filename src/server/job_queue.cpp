@@ -1,5 +1,6 @@
 #include "job_queue.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <random>
 
@@ -57,6 +58,16 @@ std::shared_ptr<Job> JobQueue::find(const std::string &id) {
     std::lock_guard<std::mutex> lk(mu_);
     auto it = jobs_.find(id);
     return it == jobs_.end() ? nullptr : it->second;
+}
+
+std::vector<std::shared_ptr<Job>> JobQueue::recent(size_t limit) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::shared_ptr<Job>> out;
+    out.reserve(limit ? std::min(limit, jobs_.size()) : jobs_.size());
+    for (auto it = jobs_.rbegin(); it != jobs_.rend() && (!limit || out.size() < limit); ++it)
+        out.push_back(it->second);
+    std::sort(out.begin(), out.end(), [](const auto &a, const auto &b) { return a->created > b->created; });
+    return out;
 }
 
 bool JobQueue::cancel(const std::string &id) {

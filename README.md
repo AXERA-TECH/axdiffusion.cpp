@@ -4,7 +4,8 @@
 所有权重启动时一次性常驻 NPU 内存，之后每张图只做计算。提供命令行工具、内置网页，以及兼容
 **OpenAI Images API** 与 **A1111 (SD WebUI) API** 的 HTTP 服务，支持**动态 LoRA**。
 
-当前支持的模型：**MiniMax-H3-Image**（6 步蒸馏，无 CFG）。
+当前支持的模型：**MiniMax-H3-Image**（文生图与编辑，6 步蒸馏，无 CFG）、**MiniMax-H3**（文生视频与首帧生视频，带音频，4 步）、
+**MiniMax-H3-Ref2V**（1–3 张参考图生视频，带音频，4 步）。
 
 ![内置生图网页](docs/webui.jpg)
 
@@ -144,6 +145,59 @@ Python 调用示例见 [examples/](examples/)。
 - 1–3 张参考图（PNG / JPEG），比例 1:1 到 3:1；输出尺寸与文生图一样自由指定，最大 4096×4096。
 - 编辑用的 kernel 在第一次编辑时加载（约 3 s）。每张参考图增加约 1 s 视觉编码和 3 s VAE 编码（1:1 时）。
 - HTTP 接口里在请求中带 `images` 即为编辑，网页上直接上传参考图；见 [docs/api.md](docs/api.md)。
+
+## 视频生成（MiniMax-H3）
+
+加载视频模型目录后，同一套程序生成带立体声音频的视频（24 fps，音频 32 kHz）：文生视频、首帧生视频、
+参考图生视频（1–3 张参考图）。文本编码器、视觉编码器、DiT、视频解码器、音频解码器全部在 NPU 上执行，
+4 步采样。
+
+768p 5 秒（1344×768，124 帧）在 AX8860 上的实测，进程启动后第一次请求：
+
+| 任务 | 总耗时 | 去噪 4 步 | 视频解码 | NPU 内存峰值 |
+|---|---|---|---|---|
+| 文生视频 | **520 s** | 478 s | 41 s | 39.0 GiB |
+| 首帧生视频 | **576 s** | 517 s | 43 s | 42.0 GiB |
+| 参考图生视频（1 张 16:9 参考图） | **575 s** | 521 s | 41 s | 41.4 GiB |
+
+480p（864×480）：文生视频 3 秒 67 s、5 秒 126 s；首帧生视频 3 秒 73 s、5 秒 165 s（常驻进程内连续请求）。
+启动约 26 s，加载后常驻 NPU 内存约 29.5 GiB。
+
+视频模型与图像模型共用文本编码器和视觉编码器，参考图生视频使用另一套 DiT 权重并复用视频模型的 kernel，
+所以三个模型目录要放在同一级，目录名不要改：
+
+```
+models/MiniMax-H3-Image-AX8860/   图像模型（提供文本编码器、视觉编码器）
+models/MiniMax-H3-AX8860/         视频模型：文生视频、首帧生视频
+models/MiniMax-H3-Ref2V-AX8860/   参考图生视频
+```
+
+```bash
+# 文生视频
+./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --task txt2video \
+    --prompt "An aerial shot gliding over a frozen alpine lake at sunrise" \
+    --resolution 768p --duration 5 --seed 42 --out lake.mp4
+
+# 首帧生视频
+./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --task img2video --image first.png \
+    --prompt "The camera slowly pushes in while steam rises from the bowl" \
+    --resolution 768p --duration 5 --out dinner.mp4
+
+# 参考图生视频（--image 可重复 1–3 次，顺序对应提示词里的 Picture 1、2、3）
+./build/axdiffusion-cli --model models/MiniMax-H3-Ref2V-AX8860 --task ref2video --image ref.png \
+    --prompt "The woman from the picture laughs and picks up noodles with chopsticks" \
+    --resolution 768p --duration 5 --out ref.mp4
+```
+
+- 预设：480p 3 秒、480p 5 秒、768p 5 秒，画幅 16:9 横屏。首帧图先居中裁成 16:9，再缩放到输出尺寸。
+- 参考图保持比例，短边缩放到模型目录 `axdiffusion.json` 里的 `reference_short_edge`（默认 768），宽高各自就近取
+  32 的倍数。首帧和参考图按官方流程用 256 px 分块（至少重叠 64 px）编码，尺寸不受限。
+- 一个进程加载一个模型目录：`MiniMax-H3-AX8860` 提供 `txt2video`/`img2video`，`MiniMax-H3-Ref2V-AX8860` 提供
+  `ref2video`。多张参考图会加长序列：480p 3 秒下 2 张参考图约 121 s；768p 下多张参考图会超出现有序列长度上限。
+- 输出 H.264 + AAC 的 MP4 需要板子上装有 `ffmpeg`（例如 `apt install ffmpeg`，在 `PATH` 中即可）；没有时改写
+  Motion-JPEG AVI 和 WAV。
+- HTTP 服务加载视频模型后提供 `/v1/videos` 异步接口和视频生成网页，见 [docs/api.md](docs/api.md)。
+- 模型目录由 `export/export_video_model.py` 生成，参数说明见脚本开头的文档字符串。
 
 ## 当前限制
 

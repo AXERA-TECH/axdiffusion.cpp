@@ -69,6 +69,92 @@
 `task` 取值：`txt2img`、`edit`（带 `images` 时自动为 edit），以及视频任务（`txt2video` 等，视频模型提供时可用）。
 同一时刻只有一个任务在 NPU 上执行，其余排队；同步接口（OpenAI、A1111）内部也走同一个队列。
 
+## 视频接口（`/v1/videos`）
+
+视频模型（`arch=minimax-h3-video`）提供与上游一致风格的异步视频接口。请求体字段：
+`task`、`prompt`、`conditions`、`target{short_edge,aspect_ratio,duration_seconds}`、`seed`、`steps`。
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/v1/videos` | 提交视频任务，返回 202 与任务对象 |
+| GET | `/v1/videos/{id}` | 状态 `queued/in_progress/completed/failed/cancelled`、`progress`（0–100）、`stage`、`progress_detail`、完成后 `url` 等 |
+| GET | `/v1/videos/{id}/content` | 取视频文件；带 ffmpeg 时为 H.264+AAC MP4，否则为 Motion-JPEG AVI（音频另见同名 WAV） |
+| GET | `/v1/videos` | 最近的视频任务，新→旧；包含排队、运行中和仍在服务端保留的已完成/失败任务 |
+
+`task` 接受 `txt2video`/`t2va`（文生视频）、`img2video`/`fl2va`（首帧条件）与
+`ref2video`/`ref2va`（1–3 张图片参考）。`img2video` 需要一个首帧：
+
+```json
+{
+  "task": "img2video",
+  "prompt": "a cat walking on a sunny beach",
+  "conditions": [{"type": "image", "role": "keyframe", "frame_index": 0,
+                  "uri": "data:image/png;base64,<...>"}],
+  "target": {"short_edge": 480, "aspect_ratio": "16:9", "duration_seconds": 3},
+  "seed": 42,
+  "steps": 4
+}
+```
+
+`ref2video` 按 `conditions` 数组顺序读取 `role=reference` 的图片；`frame_index` 对参考图没有意义，会被忽略。
+参考图数量必须是 1–3 张：
+
+```json
+{
+  "task": "ref2video",
+  "prompt": "the cat from the second reference jumps onto the table and sniffs the ramen",
+  "conditions": [
+    {"type": "image", "role": "reference", "uri": "data:image/png;base64,<...>"},
+    {"type": "image", "role": "reference", "uri": "data:image/png;base64,<...>"}
+  ],
+  "target": {"short_edge": 480, "aspect_ratio": "16:9", "duration_seconds": 3},
+  "seed": 42,
+  "steps": 4
+}
+```
+
+参考图不绑定目标画布：每张图保持比例缩放到模型目录 `axdiffusion.json` 的 `reference_short_edge`
+（默认 768），再把宽高分别就近取 32 的倍数。首帧和参考图都按官方流程在像素空间切成 256 px 分块，
+块间至少重叠 64 px，编码得到的 moments 在 latent 空间线性融合；因此预处理宽高只要是 32 的倍数即可，
+不需要按画布维护专用编码 kernel。
+`ref2video` 只由带该任务的独立 Ref2VA 模型目录提供，FL2VA 目录不会开放它。
+
+- `conditions[].uri` 可以是 `data:` URI、纯 base64，或服务端可读的图片路径；也兼容顶层 `input_reference`。
+- `target.short_edge` 只支持 `480` 与 `768`；`aspect_ratio` 目前只有 `16:9`（`auto` 视为 `16:9`）。
+- `duration_seconds` 支持 `3` 与 `5`；`768p` 当前只有 5 秒档位。目标几何没有对应解码 kernel 时任务会明确失败。
+- `steps` 省略时为 4。
+
+`progress` 是整个任务的单调总体进度，不会在阶段切换时归零；各阶段按权重大致估算为：文本编码 3%、首帧/参考图编码 4%、
+去噪 75%、视频解码 14%、音频解码 2%、封装 2%。`stage` 仍是服务端内部阶段名（`text_encoder`、`text_refiner`、
+`keyframe`/`reference`、`noise`、`denoise`、`vae`、`audio_vae`、`done`），`progress_detail.step/total` 是该阶段内部的步数，
+例如去噪阶段的 `step: 2, total: 4`。
+
+响应示例（完成后 `url` 指向 `/v1/videos/{id}/content`）：
+
+```json
+{"id": "job_000001_1a2b3c4d", "object": "video", "model": "MiniMax-H3-AX8860",
+ "status": "completed", "progress": 100, "size": "864x480", "seconds": 3.04,
+ "stage": "done", "progress_detail": {"step": 1, "total": 1},
+ "content_type": "video/mp4", "seed": 42, "elapsed_seconds": 70.25,
+ "url": "/v1/videos/job_000001_1a2b3c4d/content", "completed_at": 1760000000}
+```
+
+完成的 job 带 `content_type`（`video/mp4`；没有可用 ffmpeg 或转封装失败时为 `video/x-msvideo`）、实际使用的
+`seed`，以及从开始运行到完成的 `elapsed_seconds`（秒）。媒体文件在首次请求 `/content` 时才写出，因此这组字段
+不包含首次转封装/写文件的等待时间；实际响应类型以 `/content` 的 `Content-Type` 为准。
+
+`GET /health` 的视频模型额外返回 `presets`，只列模型目录中已就绪的档位；网页的预设下拉以它为准：
+
+```json
+{"arch": "minimax-h3-video", "tasks": ["ref2video"],
+ "sizes": ["864x480", "1344x768"],
+ "presets": [{"name": "480p/3s", "width": 864, "height": 480, "duration_seconds": 3, "ready": true},
+             {"name": "480p/5s", "width": 864, "height": 480, "duration_seconds": 5, "ready": true},
+             {"name": "768p/5s", "width": 1344, "height": 768, "duration_seconds": 5, "ready": true}]}
+```
+
+`sizes` 已去重；多时长共用同一尺寸时只出现一次。
+
 ## 大图加速（`refine_steps`）
 
 可选的两遍出图，只用于文生图，默认关闭。服务先按一半宽高（取 32 的倍数）出一张完整的图，放大到目标尺寸后
@@ -84,5 +170,5 @@
 
 ## 其它
 
-- `GET /health`：`{"status", "model", "arch", "tasks", "sizes", "lora", "refine", "max_references", "load_s", "requests", "queued", "cmm_used_gib"}`
+- `GET /health`：`{"status", "model", "arch", "tasks", "sizes", "presets", "lora", "refine", "max_references", "load_s", "requests", "queued", "cmm_used_gib"}`
 - `GET /files/<name>.png`：`response_format=url` 生成的图片

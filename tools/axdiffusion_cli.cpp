@@ -2,12 +2,18 @@
 //   axdiffusion-cli --model DIR --prompt TEXT [--size N | WxH] [--seed N] [--out out.png]
 //                   [--image REF]... [--lora-dir DIR] [--lora NAME[:SCALE]]... [--repeat N] [--steps N] [--refine N]
 //                   [--blocks N] [--dump-dir DIR] [--quiet]
+//   axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT
+//                   [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect 16:9|9:16]
+//                   [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
+#include <filesystem>
 #include <string>
 
 #include "common.hpp"
 #include "json.hpp"
+#include "media_io.hpp"
 #include "model.hpp"
 
 static void usage() {
@@ -15,14 +21,19 @@ static void usage() {
                  "usage: axdiffusion-cli --model DIR --prompt TEXT [--size N|WxH]\n"
                  "                       [--seed N] [--out PNG] [--image REF]... [--lora-dir DIR] [--lora NAME[:SCALE]]...\n"
                  "                       [--repeat N] [--steps N] [--blocks N] [--dump-dir DIR] [--quiet]\n"
-                 "                       [--refine 1|2]   (two-pass: half-size image, then N steps at --size)\n");
+                 "                       [--refine 1|2]   (two-pass: half-size image, then N steps at --size)\n"
+                 "       axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT\n"
+                 "                       [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect 16:9|9:16]\n"
+                 "                       [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]\n");
 }
 
 int main(int argc, char **argv) {
-    std::string model_dir, out = "out.png";
+    std::string model_dir, out = "out.png", task, resolution, aspect = "16:9";
     axd::Request req;
     axd::ModelOptions opt;
-    int repeat = 1;
+    int repeat = 1, aligned_frames = 0;
+    double duration = 3.0;
+    bool out_set = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -33,6 +44,7 @@ int main(int argc, char **argv) {
             return argv[++i];
         };
         if (a == "--model") model_dir = next();
+        else if (a == "--task") task = next();
         else if (a == "--prompt") req.prompt = next();
         else if (a == "--size") {  // N (square) or WxH
             const std::string v = next();
@@ -46,7 +58,11 @@ int main(int argc, char **argv) {
         else if (a == "--width") req.width = std::stoi(next());
         else if (a == "--height") req.height = std::stoi(next());
         else if (a == "--seed") req.seed = std::stoull(next());
-        else if (a == "--out") out = next();
+        else if (a == "--out") out = next(), out_set = true;
+        else if (a == "--resolution") resolution = next();
+        else if (a == "--aspect") aspect = next();
+        else if (a == "--duration") duration = std::stod(next());
+        else if (a == "--frames") aligned_frames = std::stoi(next());
         else if (a == "--repeat") repeat = std::stoi(next());
         else if (a == "--steps") req.steps = std::stoi(next());
         else if (a == "--refine") req.refine_steps = std::stoi(next());
@@ -75,8 +91,37 @@ int main(int argc, char **argv) {
         usage();
         return 2;
     }
-    if (!req.images.empty()) req.task = axd::Task::edit;
+    if (task.empty()) {
+        if (!req.images.empty()) req.task = axd::Task::edit;
+    } else if (!axd::parse_task(task, req.task)) {
+        std::fprintf(stderr, "unknown --task %s\n", task.c_str());
+        return 2;
+    }
+    const bool video_task = req.task == axd::Task::txt2video || req.task == axd::Task::img2video ||
+                            req.task == axd::Task::ref2video;
+    if (video_task) {
+        if (resolution.empty()) resolution = "480p";
+        const bool portrait = aspect == "9:16" || aspect == "portrait";
+        if (!(aspect == "16:9" || aspect == "landscape" || portrait)) {
+            std::fprintf(stderr, "error: --aspect must be 16:9 or 9:16 for video presets\n");
+            return 2;
+        }
+        if (resolution == "480p") {
+            req.width = portrait ? 480 : 864;
+            req.height = portrait ? 864 : 480;
+        } else if (resolution == "768p") {
+            req.width = portrait ? 768 : 1344;
+            req.height = portrait ? 1344 : 768;
+        } else if (!resolution.empty()) {
+            std::fprintf(stderr, "error: --resolution must be 480p or 768p\n");
+            return 2;
+        }
+        if (aligned_frames > 0) req.frames = aligned_frames;
+        else req.frames = int(std::llround(duration * 24.0));
+        if (!out_set) out = "out.mp4";
+    }
     if (!req.loras.empty() && opt.lora_dir.empty()) opt.lora_dir = ".";
+    if (!req.dump_dir.empty() && !std::getenv("AXD_DUMP_DIR")) setenv("AXD_DUMP_DIR", req.dump_dir.c_str(), 1);
     try {
         auto model = axd::create_model(model_dir, opt);
         model->runtime().bind_thread();
@@ -92,15 +137,27 @@ int main(int argc, char **argv) {
                 path = out.substr(0, dot) + "_" + std::to_string(k) + (dot == std::string::npos ? "" : out.substr(dot));
             }
             double t0 = axd::now_s();
-            if (!r.images.empty() && !axd::write_png(path, r.images[0].rgb, r.images[0].width, r.images[0].height))
-                throw std::runtime_error("cannot write " + path);
-            r.seconds["png"] = axd::now_s() - t0;
+            nlohmann::json media;
+            if (!r.video.frames.empty()) {
+                auto mo = axd::write_video_media(path, r.video, r.audio);
+                r.seconds["media"] = axd::now_s() - t0;
+                media = {{"out", mo.files.front()}, {"files", mo.files}, {"container", mo.container},
+                         {"transcoded", mo.transcoded}};
+                if (!mo.note.empty()) media["note"] = mo.note;
+                path = mo.files.front();
+            } else if (!r.images.empty()) {
+                if (!axd::write_png(path, r.images[0].rgb, r.images[0].width, r.images[0].height))
+                    throw std::runtime_error("cannot write " + path);
+                r.seconds["png"] = axd::now_s() - t0;
+                media = {{"out", path}, {"files", {path}}, {"container", "png"}};
+            }
             size_t used = 0, total = 0;
             model->runtime().cmm(used, total);
             nlohmann::json j = {{"run", k},          {"out", path},          {"seed", req.seed},
                                 {"tokens", r.token_ids.size()}, {"truncated", r.truncated},
                                 {"load_s", model->load_seconds()}, {"seconds", r.seconds},
                                 {"metrics", r.metrics}, {"cmm_used_gib", used / 1073741824.0}};
+            if (!media.is_null()) j["media"] = media;
             if (!req.dump_dir.empty()) j["ids"] = r.token_ids;
             std::printf("%s\n", j.dump().c_str());
             std::fflush(stdout);
