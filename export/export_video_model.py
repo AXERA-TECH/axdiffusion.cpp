@@ -32,6 +32,9 @@ FL2VA copies the official 256 px VAE encoder tile into its own bundle::
 The three model directories should be siblings on the board.  A Ref2VA
 export references the FL2VA encoder tile rather than copying it, and fails
 early when the sibling FL2VA bundle does not contain it.
+Add ``--self-contained`` to copy everything a bundle references in its sibling
+directories (text encoder, ViT, shared kernels, VAE weights) into the bundle.
+The result has the image model's directory layout and runs on its own.
 """
 from __future__ import annotations
 
@@ -597,6 +600,69 @@ marks readiness explicitly.
     }, indent=1) + "\n")
 
 
+def _place(src: Path, dst: Path) -> None:
+    """Hard link when possible (same filesystem), copy otherwise."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists():
+        dst.unlink()
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copyfile(src, dst)
+
+
+def make_self_contained(out: Path) -> None:
+    """Copy everything the bundle references outside itself into the bundle.
+
+    Component directories named in `axdiffusion.json` (`../X/text_encoder`, ...) become `text_encoder/`, `vit/`,
+    `vae/`; AXModels referenced through `../` paths in the manifest are copied under `axmodels/` at the path they
+    have below the other bundle's `axmodels/`.  The result has the same layout as the image model directory and
+    runs without sibling directories.
+    """
+    desc_path = out / "axdiffusion.json"
+    desc = json.loads(desc_path.read_text())
+    for name, value in list(desc["components"].items()):
+        if not value.startswith("../"):
+            continue
+        src = (out / value).resolve()
+        if not src.is_dir():
+            raise FileNotFoundError(f"component {name}: {src} does not exist; --self-contained needs the sibling bundle")
+        for f in sorted(src.rglob("*")):
+            if f.is_file():
+                _place(f.resolve(), out / name / f.relative_to(src))
+        desc["components"][name] = f"{name}/"
+        print(f"[export] self-contained: {name}/ <- {src}", flush=True)
+    desc_path.write_text(json.dumps(desc, indent=1) + "\n")
+    man_path = out / "axmodels/manifest.json"
+    man = json.loads(man_path.read_text())
+    copied = 0
+    for entry in man["models"]:
+        f = entry["file"]
+        if not f.startswith("../"):
+            continue
+        src = (out / "axmodels" / f).resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"AXModel {f}: {src} does not exist; --self-contained needs the sibling bundle")
+        local = f.split("/axmodels/", 1)[1]
+        _place(src, out / "axmodels" / local)
+        entry["file"] = local
+        copied += 1
+    man_path.write_text(json.dumps(man, indent=1) + "\n")
+    print(f"[export] self-contained: {copied} AXModels copied", flush=True)
+    fmt = out / "config/format.md"
+    if fmt.is_file():
+        text = fmt.read_text()
+        a = text.find("- `text_encoder/` and `vit/` are not copied.")
+        b = text.find("- `axmodels/vae/encode_tile256.axmodel`")
+        if a >= 0 and b > a:
+            text = (text[:a] +
+                    "- `text_encoder/` and `vit/` are the same files as in the image model, and the token refiner, text\n"
+                    "  encoder and ViT kernels are the image model's.  `axmodels/vit/attn_masked_cap*.axmodel` is the one\n"
+                    "  ViT kernel specific to video: attention with a key mask, for image grids whose patch count is not\n"
+                    "  a multiple of 128.  The directory is self-contained.\n" + text[b:])
+            fmt.write_text(text)
+
+
 def write_sha(out: Path) -> None:
     print("[export] SHA256SUMS", flush=True)
     files = []
@@ -645,6 +711,8 @@ def main() -> int:
     ap.add_argument("--image-manifest", type=Path,
                     help="image-model axmodels/manifest.json whose text/ViT/refiner entries are merged")
     ap.add_argument("--no-sha", action="store_true")
+    ap.add_argument("--self-contained", action="store_true",
+                    help="copy the referenced sibling components and AXModels into the bundle (image-model layout)")
     a = ap.parse_args()
     v = a.video_root
     out = a.out
@@ -690,6 +758,8 @@ def main() -> int:
         add_image_kernels(a.image_manifest, out, a.image_link, entries)
     ref_short_edge = None if a.no_reference_short_edge or "ref2video" not in tasks else a.reference_short_edge
     write_config(out, entries, a.image_link, vae_link, not a.without_sol, tasks, ref_short_edge)
+    if a.self_contained:
+        make_self_contained(out)
     if not a.no_sha:
         write_sha(out)
     print(f"[export] done: {out} ({len(entries)} AXModels)", flush=True)

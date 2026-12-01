@@ -163,12 +163,11 @@ Python 调用示例见 [examples/](examples/)。
 480p（864×480）：文生视频 3 秒 67 s、5 秒 126 s；首帧生视频 3 秒 73 s、5 秒 165 s（常驻进程内连续请求）。
 启动约 26 s，加载后常驻 NPU 内存约 29.5 GiB。
 
-视频模型与图像模型共用文本编码器和视觉编码器，参考图生视频使用另一套 DiT 权重并复用视频模型的 kernel，
-所以三个模型目录要放在同一级，目录名不要改：
+文生视频和首帧生视频用一个模型目录，参考图生视频使用另一套 DiT 权重，是另一个模型目录。两个目录各自完整，
+结构与图像模型目录相同（`axdiffusion.json`、`axmodels/`、`config/`、`dit/`、`text_encoder/`、`vit/`、`vae/`）：
 
 ```
-models/MiniMax-H3-Image-AX8860/   图像模型（提供文本编码器、视觉编码器）
-models/MiniMax-H3-AX8860/         视频模型：文生视频、首帧生视频
+models/MiniMax-H3-AX8860/         文生视频、首帧生视频
 models/MiniMax-H3-Ref2V-AX8860/   参考图生视频
 ```
 
@@ -197,7 +196,8 @@ models/MiniMax-H3-Ref2V-AX8860/   参考图生视频
 - 输出 H.264 + AAC 的 MP4 需要板子上装有 `ffmpeg`（例如 `apt install ffmpeg`，在 `PATH` 中即可）；没有时改写
   Motion-JPEG AVI 和 WAV。
 - HTTP 服务加载视频模型后提供 `/v1/videos` 异步接口和视频生成网页，见 [docs/api.md](docs/api.md)。
-- 模型目录由 `export/export_video_model.py` 生成，参数说明见脚本开头的文档字符串。
+- 模型目录由 `export/export_video_model.py` 生成（`--self-contained` 把文本编码器、视觉编码器和共用的 kernel 一并放进目录），
+  参数说明见脚本开头的文档字符串。
 
 ## 当前限制
 
