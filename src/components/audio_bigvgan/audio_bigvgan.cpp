@@ -127,12 +127,10 @@ AudioWave AudioBigVGAN::decode(const std::vector<float> &latent, int audio_t, Ti
             const size_t lo = size_t(chunk.c0 - chunk.a) * vhost::kAudioHop;
             const size_t hi = size_t(chunk.c1 - chunk.a) * vhost::kAudioHop;
             if (hi > wav.size()) fail("audio span returned short waveform");
-            for (size_t i = lo; i < hi; ++i) {
-                const int t = int(i / vhost::kAudioHop);
-                const int s = int(i % vhost::kAudioHop);
-                if (t >= audio_t) continue;
-                out.samples[(size_t(t) * vhost::kAudioHop + s) * 2 + stereo] = std::clamp(wav[i], -1.0f, 1.0f);
-            }
+            // `wav` starts at latent step chunk.a: place each kept sample at its absolute position.
+            const size_t base = size_t(chunk.a) * vhost::kAudioHop, end = size_t(audio_t) * vhost::kAudioHop;
+            for (size_t i = lo; i < hi && base + i < end; ++i)
+                out.samples[(base + i) * 2 + stereo] = std::clamp(wav[i], -1.0f, 1.0f);
         }
     }
     timing.total = now_s() - t0;
