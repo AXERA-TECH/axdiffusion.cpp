@@ -118,7 +118,7 @@ AudioWave AudioBigVGAN::decode(const std::vector<float> &latent, int audio_t, Ti
         for (int t = 0; t < audio_t; ++t)
             for (int c = 0; c < 32; ++c)
                 plane[size_t(t) * 32 + c] =
-                    (latent[(size_t(c) * 2 + stereo) * audio_t + t] / 4.0f) * vhost::kAudioStd[c] +
+                    latent[(size_t(c) * 2 + stereo) * audio_t + t] * vhost::kAudioStd[c] +
                     vhost::kAudioMean[c];
         for (auto &chunk : chunks) {
             std::vector<float> span(plane.begin() + size_t(chunk.a) * 32,

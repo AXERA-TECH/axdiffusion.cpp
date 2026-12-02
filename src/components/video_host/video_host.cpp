@@ -463,7 +463,7 @@ std::vector<float> denormalize_audio_latent(const std::vector<float> &latent, in
         for (int stereo = 0; stereo < 2; ++stereo)
             for (int t = 0; t < audio_t; ++t) {
                 const size_t i = (size_t(c) * 2 + stereo) * audio_t + t;
-                out[i] = (latent[i] / 4.0f) * kAudioStd[c] + kAudioMean[c];
+                out[i] = latent[i] * kAudioStd[c] + kAudioMean[c];
             }
     return out;
 }
