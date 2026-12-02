@@ -515,27 +515,29 @@ def write_config(out: Path, entries: list[dict], image_link: str, vae_link: str,
     def sol_ready(geometry: str) -> bool:
         return include_sol and geometry in sol_geoms
 
-    presets = {
-        "presets": [
-            {"name": "480p/3s", "width": 864, "height": 480, "duration_seconds": 3, "frame_count": 73,
-             "latent": [22, 30, 54], "audio_t": 122,
-             "sol_ready": sol_ready("sol_22x30x54")},
-            {"name": "480p/3s-portrait", "width": 480, "height": 864, "duration_seconds": 3, "frame_count": 73,
-             "latent": [22, 54, 30], "audio_t": 122,
-             "sol_ready": sol_ready("sol_22x54x30")},
-            {"name": "480p/5s", "width": 864, "height": 480, "duration_seconds": 5, "frame_count": 124,
-             "latent": [37, 30, 54], "audio_t": 207,
-             "sol_ready": sol_ready("sol_37x30x54")},
-            {"name": "480p/5s-portrait", "width": 480, "height": 864, "duration_seconds": 5, "frame_count": 124,
-             "latent": [37, 54, 30], "audio_t": 207,
-             "sol_ready": sol_ready("sol_37x54x30")},
-            {"name": "768p/5s", "width": 1344, "height": 768, "duration_seconds": 5, "frame_count": 124,
-             "latent": [37, 48, 84], "audio_t": 207, "sol_ready": sol_ready("sol_37x48x84")},
-            {"name": "768p/5s-portrait", "width": 768, "height": 1344, "duration_seconds": 5, "frame_count": 124,
-             "latent": [37, 84, 48], "audio_t": 207,
-             "sol_ready": sol_ready("sol_37x84x48")},
-        ]
-    }
+    # Canvases follow upstream adapt_shape_v1 (768 short edge, 768x1344 area cap, nearest 32 px per axis) for the
+    # upstream aspect-ratio list; the 480 class is ours and 16:9 only.  A preset is usable once its Sol geometry
+    # (latent T x H/16 x W/16) is in the model directory.
+    def canvas(short_edge: int, aw: int, ah: int) -> tuple[int, int]:
+        cap_w = {768: 1344, 480: 864}[short_edge]
+        r = aw / ah
+        w, h = (short_edge * r, short_edge) if r >= 1 else (short_edge, short_edge / r)
+        if w * h > short_edge * cap_w:
+            s = (short_edge * cap_w / (w * h)) ** 0.5
+            w, h = w * s, h * s
+        return max(32, round(w / 32) * 32), max(32, round(h / 32) * 32)
+
+    timing = {3: (73, 22, 122), 5: (124, 37, 207)}
+    plist = []
+    for short_edge, ratios in ((480, ["16:9"]), (768, ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"])):
+        for ratio in ratios:
+            w, h = canvas(short_edge, *map(int, ratio.split(":")))
+            for dur, (frames, lt, at) in timing.items():
+                geom = f"sol_{lt}x{h // 16}x{w // 16}"
+                plist.append({"name": f"{short_edge}p/{ratio}/{dur}s", "width": w, "height": h,
+                              "aspect_ratio": ratio, "duration_seconds": dur, "frame_count": frames,
+                              "latent": [lt, h // 16, w // 16], "audio_t": at, "sol_ready": sol_ready(geom)})
+    presets = {"presets": plist}
     (cfg / "presets.json").write_text(json.dumps(presets, indent=1) + "\n")
     (cfg / "sigma.json").write_text(json.dumps({
         "formula": "sigma_i = shift*q_i/(1+(shift-1)*q_i), q_i=(N-i)/N, then append 0",

@@ -160,6 +160,17 @@ Python 调用示例见 [examples/](examples/)。
 | 首帧生视频 | **576 s** | 517 s | 43 s | 42.0 GiB |
 | 参考图生视频（1 张 16:9 参考图） | **575 s** | 521 s | 41 s | 41.4 GiB |
 
+768p 各画幅文生视频（进程启动后第一次请求，总耗时 / NPU 内存峰值）：
+
+| 画幅 | 尺寸 | 3 秒（73 帧） | 5 秒（124 帧） |
+|---|---|---|---|
+| 21:9 | 1536×672 | 228 s / 35.9 GiB | 523 s / 39.2 GiB |
+| 16:9 | 1344×768 | 229 s / 35.9 GiB | 520 s / 39.0 GiB |
+| 4:3 | 1024×768 | 165 s / 34.6 GiB | 360 s / 37.3 GiB |
+| 1:1 | 768×768 | 116 s / 33.5 GiB | 228 s / 35.3 GiB |
+| 3:4 | 768×1024 | 164 s / 34.6 GiB | 360 s / 37.3 GiB |
+| 9:16 | 768×1344 | 229 s / 35.9 GiB | 523 s / 39.2 GiB |
+
 480p（864×480）：文生视频 3 秒 67 s、5 秒 126 s；首帧生视频 3 秒 73 s、5 秒 165 s（常驻进程内连续请求）。
 启动约 26 s。
 
@@ -190,6 +201,11 @@ models/MiniMax-H3-Ref2V-AX8860/   参考图生视频
     --prompt "An aerial shot gliding over a frozen alpine lake at sunrise" \
     --resolution 768p --duration 5 --seed 42 --out lake.mp4
 
+# 竖屏 9:16
+./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --task txt2video \
+    --prompt "Vertical phone video. A woman stands on a city street at night, smiling and waving at the camera" \
+    --resolution 768p --aspect 9:16 --duration 3 --out street.mp4
+
 # 首帧生视频
 ./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --task img2video --image first.png \
     --prompt "The camera slowly pushes in while steam rises from the bowl" \
@@ -201,7 +217,11 @@ models/MiniMax-H3-Ref2V-AX8860/   参考图生视频
     --resolution 768p --duration 5 --out ref.mp4
 ```
 
-- 预设：480p 3 秒、480p 5 秒、768p 5 秒，画幅 16:9 横屏。首帧图先居中裁成 16:9，再缩放到输出尺寸。
+- 画幅：768p 支持 21:9、16:9、4:3、1:1、3:4、9:16（`--aspect`，默认 16:9），3 秒和 5 秒；480p 只有 16:9。
+  尺寸按短边 768、面积不超过 1344×768、宽高各取 32 的倍数，与官方一致。首帧生视频不指定画幅时取最接近首帧图的一档，
+  首帧图居中裁到该画幅再缩放。
+- 竖屏（3:4、9:16）用横向场景的提示词（如海边奔跑的跟拍）时，模型偶尔会把整个画面横着躺倒生成；提示词写明竖拍、
+  人物站立等竖构图内容即可。
 - 参考图保持比例，短边缩放到模型目录 `axdiffusion.json` 里的 `reference_short_edge`（默认 768），宽高各自就近取
   32 的倍数。首帧和参考图按官方流程用 256 px 分块（至少重叠 64 px）编码，尺寸不受限。
 - 一个进程加载一个模型目录：`MiniMax-H3-AX8860` 提供 `txt2video`/`img2video`，`MiniMax-H3-Ref2V-AX8860` 提供

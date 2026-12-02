@@ -18,6 +18,7 @@
 #include "api.hpp"
 #include "common.hpp"
 #include "media_io.hpp"
+#include "video_host.hpp"
 
 namespace axd {
 
@@ -200,28 +201,18 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
             if (r.steps != 0 && r.steps != 4 && r.steps != 8)
                 return json_error(res, 400, "steps must be 4 or 8");
 
-            // target {short_edge, aspect_ratio, duration_seconds}
+            // target {short_edge, aspect_ratio, duration_seconds}.  Canvas math follows upstream adapt_shape_v1;
+            // which canvases can actually run is decided by the model's presets (Sol decoder kernels).
             nlohmann::json target = b.value("target", nlohmann::json::object());
-            int short_edge = target.value("short_edge", 480);
-            std::string aspect = target.value("aspect_ratio", std::string("16:9"));
-            if (aspect == "auto") aspect = "16:9";
-            if (aspect != "16:9" && aspect != "9:16")
-                return json_error(res, 400, "aspect_ratio must be 16:9 or 9:16 for the available presets");
-            const bool portrait = aspect == "9:16";
-            if (short_edge == 480) {
-                r.width = portrait ? 480 : 864;
-                r.height = portrait ? 864 : 480;
-            } else if (short_edge == 768) {
-                r.width = portrait ? 768 : 1344;
-                r.height = portrait ? 1344 : 768;
-            } else {
-                return json_error(res, 400, "short_edge must be 480 or 768");
-            }
+            const int short_edge = target.value("short_edge", 480);
+            if (short_edge != 480 && short_edge != 768) return json_error(res, 400, "short_edge must be 480 or 768");
+            std::string aspect = target.value("aspect_ratio", std::string("auto"));
+            const auto &ratios = vhost::video_aspect_ratios();
+            if (aspect != "auto" && std::find(ratios.begin(), ratios.end(), aspect) == ratios.end())
+                return json_error(res, 400, "aspect_ratio must be auto, 21:9, 16:9, 4:3, 1:1, 3:4 or 9:16");
             double duration = target.value("duration_seconds", 3.0);
             if (duration != 3.0 && duration != 5.0)
                 return json_error(res, 400, "duration_seconds must be 3 or 5");
-            if (short_edge == 768 && duration != 5.0)
-                return json_error(res, 400, "768p is only available for 5-second videos");
             r.frames = frames_for_duration(duration);
             r.fps = float(kVideoFps);
 
@@ -257,6 +248,29 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
                 return json_error(res, 400, "ref2video needs one to three reference images in conditions");
             if (r.task == Task::ref2video && r.images.size() > 3)
                 return json_error(res, 400, "ref2video accepts at most three reference images");
+
+            // auto: txt2video/ref2video use 16:9 (upstream task default); img2video at 768 follows the keyframe,
+            // snapped to the closest listed ratio because decoder kernels exist only for those canvases.  The
+            // 480 class (ours, not upstream) is 16:9 only.
+            if (aspect == "auto")
+                aspect = r.task == Task::img2video && short_edge == 768
+                             ? vhost::nearest_video_aspect(r.images[0].width, r.images[0].height)
+                             : std::string("16:9");
+            int aw = 0, ah = 0;
+            vhost::parse_aspect_ratio(aspect, aw, ah);
+            const auto canvas = vhost::video_canvas(short_edge, aw, ah);
+            r.width = canvas[0];
+            r.height = canvas[1];
+            {
+                bool ready = false;
+                for (const auto &p : info.presets)
+                    if (p.width == r.width && p.height == r.height && p.duration_seconds == duration && p.ready) ready = true;
+                if (!ready)
+                    return json_error(res, 400,
+                                      "no decoder kernels for " + std::to_string(r.width) + "x" +
+                                          std::to_string(r.height) + " " + std::to_string(int(duration)) +
+                                          " s in this model directory (see GET /health presets)");
+            }
 
             auto job = ctx.queue.submit(std::move(r));
             res.status = 202;

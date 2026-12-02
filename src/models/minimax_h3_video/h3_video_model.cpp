@@ -237,8 +237,8 @@ std::vector<float> audio_rows_to_latent(const std::vector<float> &rows, int audi
 }
 
 // Centre crop to the aspect ratio of the output, so that the following resize does not stretch the picture.
-// An image within 3% of the output aspect ratio is returned unchanged: the reference pipeline resizes a 16:9
-// picture straight to the 864x480 / 1344x768 canvas, and so do we.
+// An image within 3% of the output aspect ratio is returned unchanged: the reference pipeline resizes such a
+// picture straight to the canvas (e.g. 16:9 to 1344x768), and so do we.
 Image crop_to_aspect(const Image &in, int out_w, int out_h) {
     int w = in.width, h = in.height;
     const double skew = (double(w) * out_h) / (double(h) * out_w);
@@ -885,7 +885,7 @@ private:
             if (p.frame_count == g.frame_count) return p;
         }
         fail("unsupported video preset " + std::to_string(width) + "x" + std::to_string(height) + " (" +
-             std::to_string(g.frame_count) + " frames); use 480p 3/5 s or 768p 5 s, 16:9 or 9:16");
+             std::to_string(g.frame_count) + " frames); config/presets.json lists the available canvases");
     }
 
     // Mean/logvar moments of one frame, encoded like the official pipeline (vae_encoder_tiling): 256 px tiles

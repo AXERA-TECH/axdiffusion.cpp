@@ -120,8 +120,13 @@
 `ref2video` 只由带该任务的独立 Ref2VA 模型目录提供，FL2VA 目录不会开放它。
 
 - `conditions[].uri` 可以是 `data:` URI、纯 base64，或服务端可读的图片路径；也兼容顶层 `input_reference`。
-- `target.short_edge` 只支持 `480` 与 `768`；`aspect_ratio` 目前只有 `16:9`（`auto` 视为 `16:9`）。
-- `duration_seconds` 支持 `3` 与 `5`；`768p` 当前只有 5 秒档位。目标几何没有对应解码 kernel 时任务会明确失败。
+- `target.short_edge` 为 `768` 或 `480`。`768` 与上游一致：`aspect_ratio` 可选 `21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16`，
+  画布按短边 768、面积不超过 1344×768、宽高各自就近取 32 的倍数，依次为 1536×672、1344×768、1024×768、768×768、
+  768×1024、768×1344。`480` 只有 `16:9`（864×480）。
+- `aspect_ratio` 缺省或为 `auto` 时：文生视频、参考图生视频用 `16:9`；首帧生视频在 768 下取最接近首帧图比例的一档，
+  再把首帧居中裁到该比例。
+- `duration_seconds` 支持 `3` 与 `5`。所选画布和时长在模型目录里没有对应的视频解码 kernel 时，请求直接返回 400；
+  可用组合见 `GET /health` 的 `presets`。
 - `steps` 省略时为 4。
 
 `progress` 是整个任务的单调总体进度，不会在阶段切换时归零；各阶段按权重大致估算为：文本编码 3%、首帧/参考图编码 4%、
@@ -148,9 +153,9 @@
 ```json
 {"arch": "minimax-h3-video", "tasks": ["ref2video"],
  "sizes": ["864x480", "1344x768"],
- "presets": [{"name": "480p/3s", "width": 864, "height": 480, "duration_seconds": 3, "ready": true},
+ "presets": [{"name": "480p/16:9/3s", "width": 864, "height": 480, "duration_seconds": 3, "ready": true},
              {"name": "480p/5s", "width": 864, "height": 480, "duration_seconds": 5, "ready": true},
-             {"name": "768p/5s", "width": 1344, "height": 768, "duration_seconds": 5, "ready": true}]}
+             {"name": "768p/16:9/5s", "width": 1344, "height": 768, "duration_seconds": 5, "ready": true}]}
 ```
 
 `sizes` 已去重；多时长共用同一尺寸时只出现一次。

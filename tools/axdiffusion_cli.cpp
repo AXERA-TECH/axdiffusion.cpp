@@ -3,8 +3,9 @@
 //                   [--image REF]... [--lora-dir DIR] [--lora NAME[:SCALE]]... [--repeat N] [--steps N] [--refine N]
 //                   [--blocks N] [--dump-dir DIR] [--quiet]
 //   axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT
-//                   [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect 16:9|9:16]
+//                   [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect 21:9|16:9|4:3|1:1|3:4|9:16]
 //                   [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
@@ -15,6 +16,7 @@
 #include "json.hpp"
 #include "media_io.hpp"
 #include "model.hpp"
+#include "video_host.hpp"
 
 static void usage() {
     std::fprintf(stderr,
@@ -23,8 +25,9 @@ static void usage() {
                  "                       [--repeat N] [--steps N] [--blocks N] [--dump-dir DIR] [--quiet]\n"
                  "                       [--refine 1|2]   (two-pass: half-size image, then N steps at --size)\n"
                  "       axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT\n"
-                 "                       [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect 16:9|9:16]\n"
-                 "                       [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]\n");
+                 "                       [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect 21:9|16:9|4:3|1:1|3:4|9:16]\n"
+                 "                       [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]\n"
+                 "       common: [--device N]   (AXCL card index, default 0)\n");
 }
 
 int main(int argc, char **argv) {
@@ -70,6 +73,7 @@ int main(int argc, char **argv) {
         else if (a == "--dump-dir") req.dump_dir = next();
         else if (a == "--quiet") axd::g_verbose = false;
         else if (a == "--lora-dir") opt.lora_dir = next();
+        else if (a == "--device") opt.device = std::stoi(next());
         else if (a == "--image") req.images.push_back(axd::load_image(next()));
         else if (a == "--lora") {
             std::string v = next();
@@ -101,21 +105,25 @@ int main(int argc, char **argv) {
                             req.task == axd::Task::ref2video;
     if (video_task) {
         if (resolution.empty()) resolution = "480p";
-        const bool portrait = aspect == "9:16" || aspect == "portrait";
-        if (!(aspect == "16:9" || aspect == "landscape" || portrait)) {
-            std::fprintf(stderr, "error: --aspect must be 16:9 or 9:16 for video presets\n");
+        if (aspect == "landscape") aspect = "16:9";
+        if (aspect == "portrait") aspect = "9:16";
+        const auto &ratios = axd::vhost::video_aspect_ratios();
+        int aw = 0, ah = 0;
+        if (std::find(ratios.begin(), ratios.end(), aspect) == ratios.end() ||
+            !axd::vhost::parse_aspect_ratio(aspect, aw, ah)) {
+            std::fprintf(stderr, "error: --aspect must be one of 21:9, 16:9, 4:3, 1:1, 3:4, 9:16\n");
             return 2;
         }
-        if (resolution == "480p") {
-            req.width = portrait ? 480 : 864;
-            req.height = portrait ? 864 : 480;
-        } else if (resolution == "768p") {
-            req.width = portrait ? 768 : 1344;
-            req.height = portrait ? 1344 : 768;
-        } else if (!resolution.empty()) {
+        int short_edge = 0;
+        if (resolution == "480p") short_edge = 480;
+        else if (resolution == "768p") short_edge = 768;
+        else {
             std::fprintf(stderr, "error: --resolution must be 480p or 768p\n");
             return 2;
         }
+        const auto canvas = axd::vhost::video_canvas(short_edge, aw, ah);
+        req.width = canvas[0];
+        req.height = canvas[1];
         if (aligned_frames > 0) req.frames = aligned_frames;
         else req.frames = int(std::llround(duration * 24.0));
         if (!out_set) out = "out.mp4";

@@ -330,7 +330,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
   <div class="brand"><h1>axdiffusion</h1><span class="model" id="vModel"></span></div>
   <div class="form">
     <div class="field">
-      <div class="name"><span>模式</span><span class="aux">固定 16:9 横屏</span></div>
+      <div class="name"><span>模式</span><span class="aux">画幅和时长在下面的预设里选</span></div>
       <div class="chips" id="vModes">
         <button class="chip" type="button" data-mode="txt2video" aria-pressed="true">文生视频</button>
         <button class="chip" type="button" data-mode="img2video" aria-pressed="false">首帧生视频</button>
@@ -347,7 +347,7 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
       </div>
       <div class="drop" id="vDrop" tabindex="0" role="button">拖入、粘贴或点击选择一张首帧图</div>
       <input id="vFile" type="file" accept="image/*" hidden>
-      <div class="note">不是 16:9 的图会居中裁成 16:9；生成的视频从这张图开始。</div>
+      <div class="note">图片比例和所选画幅不同时会居中裁切；生成的视频从这张图开始。</div>
     </div>
 
     <div class="field" id="vRefField" hidden>
@@ -855,7 +855,11 @@ addEventListener('resize', () => fitFrame());
     return r ? m + ' 分 ' + r + ' 秒' : m + ' 分钟';
   };
   const presetKey = p => p.width + 'x' + p.height + '|' + p.duration_seconds;
-  const presetText = p => Math.min(p.width, p.height) + 'p ' + Number(p.duration_seconds) + ' 秒';
+  // The output aspect ratios the server accepts; a preset's canvas is the 32 px rounding of one of them.
+  const ASPECTS = [['21:9', 21 / 9], ['16:9', 16 / 9], ['4:3', 4 / 3], ['1:1', 1], ['3:4', 3 / 4], ['9:16', 9 / 16]];
+  const aspectOf = p => ASPECTS.reduce((b, a) =>
+    Math.abs(Math.log(a[1] * p.height / p.width)) < Math.abs(Math.log(b[1] * p.height / p.width)) ? a : b)[0];
+  const presetText = p => Math.min(p.width, p.height) + 'p ' + aspectOf(p) + ' · ' + Number(p.duration_seconds) + ' 秒';
   const estimate = p => {
     // Ref2VA has not been timed on the board yet (extra ViT + per-image VAE
     // passes), so do not show an estimate derived from another task.
@@ -1124,7 +1128,7 @@ addEventListener('resize', () => fitFrame());
         : V.mode === 'ref2video' ? V.refs.map(uri => ({type: 'image', role: 'reference', uri})) : [];
       const body = {
         task: V.mode, prompt, conditions,
-        target: {short_edge: Math.min(V.preset.width, V.preset.height), aspect_ratio: '16:9',
+        target: {short_edge: Math.min(V.preset.width, V.preset.height) >= 672 ? 768 : 480, aspect_ratio: aspectOf(V.preset),
                  duration_seconds: Number(V.preset.duration_seconds)},
         steps: 4
       };

@@ -134,6 +134,16 @@ TextPresentation text_presentation_multi(const std::vector<std::vector<int32_t>>
 // axis to the nearest multiple of 32 (minimum 32).  Returns {width, height}.
 std::array<int, 2> reference_image_size(int width, int height, int short_edge);
 std::vector<float> time_shift_sigmas(int steps, float shift);
+// Output aspect ratios the serving API accepts (upstream task_profiles MINIMAX_H3_FINITE_ASPECT_RATIOS).
+const std::vector<std::string> &video_aspect_ratios();
+// Parse "W:H" with positive integers; false on anything else.
+bool parse_aspect_ratio(const std::string &text, int &w, int &h);
+// Upstream adapt_shape_v1 canvas: nominal short edge `short_edge`, area capped at the 16:9 canvas of that
+// short edge (768 -> 1344x768, 480 -> 864x480; no other short edge), both axes rounded to the nearest multiple of 32.
+// The ratio must lie within 1:4..4:1.  Returns {width, height}.
+std::array<int, 2> video_canvas(int short_edge, double aspect_w, double aspect_h);
+// The listed aspect ratio closest to width:height (by log ratio).
+std::string nearest_video_aspect(int width, int height);
 bool valid_preset(int width, int height, double duration);
 // Runtime-tier rule from DESIGN.md section 8: padded-granule < used <= padded.
 // Tiers are considered in the supplied order; 0 means no tier fits.

@@ -1,5 +1,6 @@
 // Host math regression: every expected value comes from an independent Python
 // implementation of the upstream formulas.  No AXCL SDK or board is needed.
+#include <map>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -97,11 +98,37 @@ int main() {
         eq(g.audio_rows, e.at("audio_rows").get<int>());
     }
     CHECK(valid_preset(864, 480, 3));
-    CHECK(valid_preset(480, 864, 3));
-    CHECK(valid_preset(480, 864, 5));
+    CHECK(!valid_preset(480, 864, 3));
     CHECK(valid_preset(768, 1344, 5));
-    CHECK(!valid_preset(768, 1344, 3));
+    CHECK(valid_preset(768, 1344, 3));
+    CHECK(valid_preset(1536, 672, 5));
     CHECK(!valid_preset(1024, 576, 3));
+    CHECK(!valid_preset(1344, 768, 4));
+    // Canvases from upstream adapt_shape_v1 (minimax_h3_resolve_spatial_shape) for the finite ratio list.
+    {
+        const std::map<std::string, std::array<int, 2>> want = {
+            {"21:9", {1536, 672}}, {"16:9", {1344, 768}}, {"4:3", {1024, 768}},
+            {"1:1", {768, 768}},   {"3:4", {768, 1024}},  {"9:16", {768, 1344}}};
+        eq(video_aspect_ratios().size(), want.size());
+        for (const auto &a : video_aspect_ratios()) {
+            int w = 0, h = 0;
+            CHECK(parse_aspect_ratio(a, w, h));
+            const auto c = video_canvas(768, w, h);
+            eq(c[0], want.at(a)[0]);
+            eq(c[1], want.at(a)[1]);
+        }
+        const auto c480 = video_canvas(480, 16, 9);
+        eq(c480[0], 864);
+        eq(c480[1], 480);
+        int w = 0, h = 0;
+        CHECK(!parse_aspect_ratio("16x9", w, h));
+        CHECK(!parse_aspect_ratio("0:9", w, h));
+        CHECK(!parse_aspect_ratio("16:", w, h));
+        CHECK(nearest_video_aspect(1920, 1080) == "16:9");
+        CHECK(nearest_video_aspect(1000, 1300) == "3:4");
+        CHECK(nearest_video_aspect(500, 500) == "1:1");
+        CHECK(nearest_video_aspect(2560, 1080) == "21:9");
+    }
     eq(decoded_frame_count(22), 73);
     eq(decoded_frame_count(37), 124);
 

@@ -203,12 +203,70 @@ std::vector<float> time_shift_sigmas(int steps, float shift) {
     return out;
 }
 
+const std::vector<std::string> &video_aspect_ratios() {
+    static const std::vector<std::string> ratios = {"21:9", "16:9", "4:3", "1:1", "3:4", "9:16"};
+    return ratios;
+}
+
+bool parse_aspect_ratio(const std::string &text, int &w, int &h) {
+    const auto colon = text.find(':');
+    if (colon == std::string::npos || colon == 0 || colon + 1 == text.size()) return false;
+    try {
+        size_t a = 0, b = 0;
+        const int pw = std::stoi(text.substr(0, colon), &a), ph = std::stoi(text.substr(colon + 1), &b);
+        if (a != colon || b != text.size() - colon - 1 || pw <= 0 || ph <= 0) return false;
+        w = pw, h = ph;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::array<int, 2> video_canvas(int short_edge, double aspect_w, double aspect_h) {
+    if (short_edge <= 0 || !(aspect_w > 0) || !(aspect_h > 0)) fail("video canvas needs a positive short edge and ratio");
+    const double ratio = aspect_w / aspect_h;
+    if (ratio < 0.25 || ratio > 4.0) fail("video aspect ratio must be within 1:4..4:1");
+    // The area cap is the 16:9 canvas of this short edge: 768x1344 upstream (MINIMAX_H3_MAX_PIXELS); our extra
+    // 480 class uses its 864x480 canvas.
+    int cap_w = 0;
+    if (short_edge == 768) cap_w = 1344;
+    else if (short_edge == 480) cap_w = 864;
+    else fail("video short edge must be 480 or 768");
+    const double max_pixels = double(short_edge) * cap_w;
+    double w = ratio >= 1.0 ? short_edge * ratio : short_edge;
+    double h = ratio >= 1.0 ? short_edge : short_edge / ratio;
+    if (w * h > max_pixels) {
+        const double s = std::sqrt(max_pixels / (w * h));
+        w *= s, h *= s;
+    }
+    // Python round(): half to even, which is what nearbyint does in the default rounding mode.
+    auto axis = [](double v) { return std::max(32, int(std::nearbyint(v / 32.0)) * 32); };
+    return {axis(w), axis(h)};
+}
+
+std::string nearest_video_aspect(int width, int height) {
+    if (width <= 0 || height <= 0) fail("image size must be positive");
+    const double r = std::log(double(width) / height);
+    std::string best;
+    double best_d = 1e30;
+    for (const auto &a : video_aspect_ratios()) {
+        int w = 0, h = 0;
+        parse_aspect_ratio(a, w, h);
+        const double d = std::fabs(std::log(double(w) / h) - r);
+        if (d < best_d) best_d = d, best = a;
+    }
+    return best;
+}
+
 bool valid_preset(int width, int height, double duration) {
     if (duration != 3 && duration != 5) return false;
     if (width == 864 && height == 480) return true;
-    if (width == 480 && height == 864) return true;
-    if (width == 1344 && height == 768 && duration == 5) return true;
-    if (width == 768 && height == 1344 && duration == 5) return true;
+    for (const auto &a : video_aspect_ratios()) {
+        int w = 0, h = 0;
+        parse_aspect_ratio(a, w, h);
+        const auto c = video_canvas(768, w, h);
+        if (c[0] == width && c[1] == height) return true;
+    }
     return false;
 }
 
