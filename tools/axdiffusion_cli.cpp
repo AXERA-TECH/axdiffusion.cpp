@@ -3,7 +3,7 @@
 //                   [--image REF]... [--lora-dir DIR] [--lora NAME[:SCALE]]... [--repeat N] [--steps N] [--refine N]
 //                   [--blocks N] [--dump-dir DIR] [--quiet]
 //   axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT
-//                   [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect 21:9|16:9|4:3|1:1|3:4|9:16]
+//                   [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]
 //                   [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]
 #include <algorithm>
 #include <cstdio>
@@ -25,13 +25,13 @@ static void usage() {
                  "                       [--repeat N] [--steps N] [--blocks N] [--dump-dir DIR] [--quiet]\n"
                  "                       [--refine 1|2]   (two-pass: half-size image, then N steps at --size)\n"
                  "       axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT\n"
-                 "                       [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect 21:9|16:9|4:3|1:1|3:4|9:16]\n"
+                 "                       [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]\n"
                  "                       [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]\n"
                  "       common: [--device N]   (AXCL card index, default 0)\n");
 }
 
 int main(int argc, char **argv) {
-    std::string model_dir, out = "out.png", task, resolution, aspect = "16:9";
+    std::string model_dir, out = "out.png", task, resolution, aspect = "auto";
     axd::Request req;
     axd::ModelOptions opt;
     int repeat = 1, aligned_frames = 0;
@@ -107,6 +107,11 @@ int main(int argc, char **argv) {
         if (resolution.empty()) resolution = "480p";
         if (aspect == "landscape") aspect = "16:9";
         if (aspect == "portrait") aspect = "9:16";
+        // Same rule as /v1/videos: auto is 16:9, except img2video at 768p follows the first frame.
+        if (aspect == "auto")
+            aspect = req.task == axd::Task::img2video && resolution == "768p" && !req.images.empty()
+                         ? axd::vhost::nearest_video_aspect(req.images[0].width, req.images[0].height)
+                         : std::string("16:9");
         const auto &ratios = axd::vhost::video_aspect_ratios();
         int aw = 0, ah = 0;
         if (std::find(ratios.begin(), ratios.end(), aspect) == ratios.end() ||
