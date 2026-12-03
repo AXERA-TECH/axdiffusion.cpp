@@ -1,5 +1,6 @@
 #include "media_io.hpp"
 
+#include <signal.h>
 #include <sys/wait.h>
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <unistd.h>
 #include <fstream>
 #include <system_error>
+#include <vector>
 
 #include "common.hpp"
 #include "stb_image_write.h"  // declarations only; the implementation lives in image_io.cpp
@@ -62,6 +64,50 @@ std::string ffmpeg_executable() {
     }
     const std::string exe = env ? env : "ffmpeg";
     return command_exists(exe) ? exe : std::string();
+}
+
+// libx264 when this ffmpeg has it; otherwise its built-in MPEG-4 Part 2 encoder (some vendor
+// ffmpeg builds ship without libx264, and asking for it makes ffmpeg exit before reading a frame).
+std::string video_encoder_args(const std::string &ffmpeg) {
+    static std::string cached_for, args;
+    if (cached_for == ffmpeg && !args.empty()) return args;
+    bool x264 = false;
+    if (FILE *p = popen((shell_quote(ffmpeg) + " -hide_banner -encoders 2>/dev/null").c_str(), "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), p))
+            if (std::strstr(line, " libx264 ")) x264 = true;
+        pclose(p);
+    }
+    if (!x264) AXD_LOG("note: %s has no libx264; encoding MPEG-4 Part 2 video instead", ffmpeg.c_str());
+    cached_for = ffmpeg;
+    args = x264 ? "-c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p " : "-c:v mpeg4 -q:v 2 -pix_fmt yuv420p ";
+    return args;
+}
+
+// BT.601 limited-range RGB -> planar YUV 4:2:0 (what ffmpeg's default rgb24 -> yuv420p gives).
+// Feeding ffmpeg yuv420p directly avoids its colour conversion, which some vendor builds get wrong.
+void rgb_to_yuv420p(const uint8_t *rgb, int w, int h, std::vector<uint8_t> &out) {
+    const size_t ys = size_t(w) * h, cs = ys / 4;
+    out.resize(ys + 2 * cs);
+    uint8_t *Y = out.data(), *U = Y + ys, *V = U + cs;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            const uint8_t *p = rgb + (size_t(y) * w + x) * 3;
+            Y[size_t(y) * w + x] = uint8_t(((66 * p[0] + 129 * p[1] + 25 * p[2] + 128) >> 8) + 16);
+        }
+    for (int y = 0; y < h; y += 2)
+        for (int x = 0; x < w; x += 2) {
+            int r = 0, g = 0, b = 0;
+            for (int dy = 0; dy < 2; ++dy)
+                for (int dx = 0; dx < 2; ++dx) {
+                    const uint8_t *p = rgb + (size_t(y + dy) * w + x + dx) * 3;
+                    r += p[0], g += p[1], b += p[2];
+                }
+            r = (r + 2) / 4, g = (g + 2) / 4, b = (b + 2) / 4;
+            const size_t c = size_t(y / 2) * (w / 2) + x / 2;
+            U[c] = uint8_t(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+            V[c] = uint8_t(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+        }
 }
 
 std::string primary_stem(const std::string &path) {
@@ -250,20 +296,37 @@ MediaOutput write_video_media(const std::string &out_path, const Video &video, c
         const int w = video.width > 0 ? video.width : video.frames.front().width;
         const int h = video.height > 0 ? video.height : video.frames.front().height;
         const float fps = video.fps > 0 ? video.fps : 24.0f;
+        const bool yuv_in = w % 2 == 0 && h % 2 == 0;
         std::string cmd = shell_quote(ffmpeg) +
-                          " -hide_banner -loglevel error -y -f rawvideo -pix_fmt rgb24 -s " +
+                          " -hide_banner -loglevel error -y -f rawvideo -pix_fmt " + (yuv_in ? "yuv420p" : "rgb24") + " -s " +
                           std::to_string(w) + "x" + std::to_string(h) + " -r " + std::to_string(fps) +
                           " -i pipe:0 ";
         if (use_audio) cmd += "-i " + shell_quote(wav_tmp) + " ";
-        cmd += "-c:v libx264 -preset medium -crf 18 -pix_fmt yuv420p ";
+        cmd += video_encoder_args(ffmpeg);
         if (use_audio) cmd += "-c:a aac -b:a 192k -shortest ";
         cmd += "-movflags +faststart " + shell_quote(out_path);
+        // If ffmpeg exits early, writes to its pipe must fail with EPIPE (and fall back below)
+        // instead of SIGPIPE killing the process after the whole generation.
+        struct sigaction ign {}, prev {};
+        ign.sa_handler = SIG_IGN;
+        sigemptyset(&ign.sa_mask);
+        sigaction(SIGPIPE, &ign, &prev);
         FILE *pipe = popen(cmd.c_str(), "w");
         bool ok = pipe != nullptr;
         if (pipe) {
+            std::vector<uint8_t> yuv;
             for (const auto &frame : video.frames) {
-                if (frame.width != w || frame.height != h ||
-                    std::fwrite(frame.rgb.data(), 1, frame.rgb.size(), pipe) != frame.rgb.size()) {
+                if (frame.width != w || frame.height != h) {
+                    ok = false;
+                    break;
+                }
+                const uint8_t *data = frame.rgb.data();
+                size_t bytes = frame.rgb.size();
+                if (yuv_in) {
+                    rgb_to_yuv420p(frame.rgb.data(), w, h, yuv);
+                    data = yuv.data(), bytes = yuv.size();
+                }
+                if (std::fwrite(data, 1, bytes, pipe) != bytes) {
                     ok = false;
                     break;
                 }
@@ -271,6 +334,7 @@ MediaOutput write_video_media(const std::string &out_path, const Video &video, c
             const int rc = pclose(pipe);
             ok = ok && rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0;
         }
+        sigaction(SIGPIPE, &prev, nullptr);
         std::error_code ec;
         if (use_audio) std::filesystem::remove(wav_tmp, ec);
         if (ok && std::filesystem::exists(out_path)) {
