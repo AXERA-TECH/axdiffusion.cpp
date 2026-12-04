@@ -77,7 +77,8 @@ public:
                        const std::vector<float> &cond_rows, std::vector<float> &video_rows,
                        std::vector<float> &audio_rows, int steps, bool lora, Timing &timing,
                        Progress *progress = nullptr, const char *stage = "denoise",
-                       const std::vector<uint16_t> *refined_override = nullptr);
+                       const std::vector<uint16_t> *refined_override = nullptr,
+                       const std::vector<int> *keyframe_indices = nullptr);
 
 private:
     struct Kernel {

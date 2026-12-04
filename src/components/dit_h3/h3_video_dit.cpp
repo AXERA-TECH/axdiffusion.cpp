@@ -340,10 +340,12 @@ VideoDitResult VideoDit::run(const std::vector<uint16_t> &text_hidden, int text_
                              const std::vector<float> &cond_rows, std::vector<float> &video_rows,
                              std::vector<float> &audio_rows, int steps, bool lora, Timing &timing,
                              Progress *progress, const char *stage,
-                             const std::vector<uint16_t> *refined_override) {
+                             const std::vector<uint16_t> *refined_override,
+                             const std::vector<int> *keyframe_indices) {
     if (steps != 4 && steps != 8) fail("video DiT accepts 4 or 8 steps");
     auto layout = reference_latent_hw.empty()
-                      ? vhost::packed_layout(g, text_rows, cond_frames, text_tags.empty() ? nullptr : &text_tags)
+                      ? vhost::packed_layout(g, text_rows, cond_frames, text_tags.empty() ? nullptr : &text_tags,
+                                             keyframe_indices)
                       : vhost::packed_layout(g, text_rows, reference_latent_hw,
                                              text_tags.empty() ? nullptr : &text_tags);
     const int padded = pick_padded(layout.used, lora);

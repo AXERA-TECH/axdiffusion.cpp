@@ -44,6 +44,9 @@ struct Request {
     float cfg = 0;       // 0 = model default
     std::vector<LoraSpec> loras;
     std::vector<Image> images;  // reference images / keyframes
+    // img2video: the frame each image pins, in image order: 0 = first frame, -1 = last frame.
+    // Empty means [0] for one image and [0, -1] for two.
+    std::vector<int> keyframe_indices;
     std::vector<Video> videos;  // reference videos
     std::vector<Audio> audios;  // reference audio
     // Two-pass large image: generate at half the size, upscale, re-noise and run only the last N denoise steps

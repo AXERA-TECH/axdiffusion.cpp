@@ -102,6 +102,21 @@ int main() {
     CHECK(valid_preset(640, 352, 5));
     CHECK(valid_preset(416, 256, 3));
     CHECK(!valid_preset(352, 640, 3));
+    {
+        // First/last keyframes (upstream packed_sequence.py): last-frame block at text_len + span - 5/3.
+        CHECK(valid_keyframe_indices({0}) && valid_keyframe_indices({-1}) && valid_keyframe_indices({0, -1}));
+        CHECK(!valid_keyframe_indices({-1, 0}) && !valid_keyframe_indices({0, 0}) && !valid_keyframe_indices({}));
+        auto g = video_geometry(3, 416, 256);  // latent_t 22
+        auto both = packed_layout(g, 10, 2, nullptr);
+        auto pos = packed_positions(both);
+        eq(both.cond_rows, 2 * g.frame_rows);
+        CHECK(pos[10][0] == 10.0);
+        CHECK(std::fabs(pos[10 + g.frame_rows][0] - 130.0) < 1e-9);
+        CHECK(pos[10 + g.frame_rows][1] == pos[10][1] && pos[10 + g.frame_rows][2] == pos[10][2]);
+        const std::vector<int> last{-1};
+        auto only_last = packed_layout(g, 10, 1, nullptr, &last);
+        CHECK(std::fabs(packed_positions(only_last)[10][0] - 130.0) < 1e-9);
+    }
     CHECK(valid_preset(768, 1344, 5));
     CHECK(valid_preset(768, 1344, 3));
     CHECK(valid_preset(1536, 672, 5));

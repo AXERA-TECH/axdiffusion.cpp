@@ -4,7 +4,7 @@
 所有权重启动时一次性常驻 NPU 内存，之后每张图只做计算。提供命令行工具、内置网页，以及兼容
 **OpenAI Images API** 与 **A1111 (SD WebUI) API** 的 HTTP 服务，支持**动态 LoRA**。
 
-当前支持的模型：**MiniMax-H3-Image**（文生图与编辑，6 步蒸馏，无 CFG）、**MiniMax-H3**（文生视频与首帧生视频，带音频，4 步）、
+当前支持的模型：**MiniMax-H3-Image**（文生图与编辑，6 步蒸馏，无 CFG）、**MiniMax-H3**（文生视频与首帧/首尾帧生视频，带音频，4 步）、
 **MiniMax-H3-Ref2V**（1–3 张参考图生视频，带音频，4 步）。
 
 ![内置生图网页](docs/webui.jpg)
@@ -220,6 +220,11 @@ models/MiniMax-H3-Ref2V-AX8860/   参考图生视频
 ./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --task img2video --image first.png \
     --prompt "The camera slowly pushes in while steam rises from the bowl" \
     --resolution 768p --duration 5 --out dinner.mp4
+
+# 首尾帧生视频（--last-image 指定尾帧；只给 --last-image 则只约束最后一帧）
+./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --task img2video --image first.png --last-image last.png \
+    --prompt "The camera pans from the doorway to the window as the sun sets" \
+    --resolution 480p --duration 5 --out shot.mp4
 
 # 参考图生视频（--image 可重复 1–3 次，顺序对应提示词里的 Picture 1、2、3）
 ./build/axdiffusion-cli --model models/MiniMax-H3-Ref2V-AX8860 --task ref2video --image ref.png \

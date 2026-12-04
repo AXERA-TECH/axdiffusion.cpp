@@ -82,7 +82,8 @@
 | GET | `/v1/videos` | 最近的视频任务，新→旧；包含排队、运行中和仍在服务端保留的已完成/失败任务 |
 
 `task` 接受 `txt2video`/`t2va`（文生视频）、`img2video`/`fl2va`（首帧条件）与
-`ref2video`/`ref2va`（1–3 张图片参考）。`img2video` 需要一个首帧：
+`ref2video`/`ref2va`（1–3 张图片参考）。`img2video` 接受首帧（`frame_index: 0`，缺省值）、尾帧
+（`frame_index: -1`）或两者都给（首尾帧，用于控制分镜），每个位置最多一张，与官方 FL2VA 的三种组合一致：
 
 ```json
 {
@@ -95,6 +96,11 @@
   "steps": 4
 }
 ```
+
+首尾帧时在 `conditions` 里再加一项 `{"type": "image", "role": "keyframe", "frame_index": -1, "uri": "..."}`，
+数组顺序不限。两张图都按目标画幅居中裁切；首尾帧比单首帧多一帧条件，序列更长，耗时略增。768p 5 秒的 21:9、16:9、9:16
+三档加首尾帧会超出模型支持的最长序列，任务会失败并提示改用 3 秒、4:3/1:1/3:4 或 480p；其余档位均可用。`frame_index`
+取 0、-1 以外的值返回 400。
 
 `ref2video` 按 `conditions` 数组顺序读取 `role=reference` 的图片；`frame_index` 对参考图没有意义，会被忽略。
 参考图数量必须是 1–3 张：

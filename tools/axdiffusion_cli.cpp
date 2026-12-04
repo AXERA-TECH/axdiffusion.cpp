@@ -3,7 +3,7 @@
 //                   [--image REF]... [--lora-dir DIR] [--lora NAME[:SCALE]]... [--repeat N] [--steps N] [--refine N]
 //                   [--blocks N] [--dump-dir DIR] [--quiet]
 //   axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT
-//                   [--image first.png|reference.png]... [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]
+//                   [--image first.png|reference.png]... [--last-image last.png] [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]
 //                   [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]
 #include <algorithm>
 #include <cstdio>
@@ -25,7 +25,7 @@ static void usage() {
                  "                       [--repeat N] [--steps N] [--blocks N] [--dump-dir DIR] [--quiet]\n"
                  "                       [--refine 1|2]   (two-pass: half-size image, then N steps at --size)\n"
                  "       axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT\n"
-                 "                       [--image first.png|reference.png]... [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]\n"
+                 "                       [--image first.png|reference.png]... [--last-image last.png] [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]\n"
                  "                       [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]\n"
                  "       common: [--device N]   (AXCL card index, default 0)\n");
 }
@@ -36,6 +36,7 @@ int main(int argc, char **argv) {
     axd::ModelOptions opt;
     int repeat = 1, aligned_frames = 0;
     double duration = 3.0;
+    std::string last_image;  // img2video: pin the last frame (alone or after --image)
     bool out_set = false;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -75,6 +76,7 @@ int main(int argc, char **argv) {
         else if (a == "--lora-dir") opt.lora_dir = next();
         else if (a == "--device") opt.device = std::stoi(next());
         else if (a == "--image") req.images.push_back(axd::load_image(next()));
+        else if (a == "--last-image") last_image = next();
         else if (a == "--lora") {
             std::string v = next();
             auto c = v.rfind(':');
@@ -100,6 +102,18 @@ int main(int argc, char **argv) {
     } else if (!axd::parse_task(task, req.task)) {
         std::fprintf(stderr, "unknown --task %s\n", task.c_str());
         return 2;
+    }
+    if (!last_image.empty()) {
+        if (req.task != axd::Task::img2video) {
+            std::fprintf(stderr, "error: --last-image needs --task img2video\n");
+            return 2;
+        }
+        if (req.images.size() > 1) {
+            std::fprintf(stderr, "error: img2video takes one --image (first frame) and one --last-image\n");
+            return 2;
+        }
+        req.keyframe_indices = req.images.empty() ? std::vector<int>{-1} : std::vector<int>{0, -1};
+        req.images.push_back(axd::load_image(last_image));
     }
     const bool video_task = req.task == axd::Task::txt2video || req.task == axd::Task::img2video ||
                             req.task == axd::Task::ref2video;

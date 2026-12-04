@@ -92,6 +92,8 @@ struct Layout {
         int latent_h = 0, latent_w = 0, rows = 0;
     };
     std::vector<CondBlock> cond_blocks;
+    // FL2VA: the frame each condition block pins (0 first, -1 last), in block order.
+    std::vector<int> keyframe_indices;
     std::vector<int32_t> text_tags;  // per text row: 1 text, 0 vision
     int cond_rows = 0;
     int used = 0;
@@ -115,8 +117,11 @@ int video_latent_t(int frame_count);
 int decoded_frame_count(int latent_t);
 Geometry video_geometry(double duration_seconds, int width, int height);
 Geometry video_geometry_frames(int frame_count, int width, int height);
+// The FL2VA keyframe signatures upstream accepts: [0], [-1], [0, -1].
+bool valid_keyframe_indices(const std::vector<int> &indices);
 Layout packed_layout(const Geometry &g, int text_len, int cond_frames,
-                     const std::vector<int32_t> *text_tags = nullptr);
+                     const std::vector<int32_t> *text_tags = nullptr,
+                     const std::vector<int> *keyframe_indices = nullptr);
 // Ref2VA packed layout: one independently sized reference block per image.
 Layout packed_layout(const Geometry &g, int text_len, const std::vector<std::array<int, 2>> &reference_latent_hw,
                      const std::vector<int32_t> *text_tags = nullptr);

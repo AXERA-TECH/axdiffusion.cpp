@@ -90,14 +90,28 @@ Geometry video_geometry_frames(int frame_count, int width, int height) {
     return g;
 }
 
+bool valid_keyframe_indices(const std::vector<int> &indices) {
+    return indices == std::vector<int>{0} || indices == std::vector<int>{-1} || indices == std::vector<int>{0, -1};
+}
+
 Layout packed_layout(const Geometry &g, int text_len, int cond_frames,
-                     const std::vector<int32_t> *text_tags) {
+                     const std::vector<int32_t> *text_tags, const std::vector<int> *keyframe_indices) {
     if (text_len <= 0) fail("text row count must be positive");
     if (cond_frames < 0 || cond_frames > 2) fail("FL2VA supports one or two keyframes");
     Layout l;
     l.g = g;
     l.text_len = text_len;
     l.cond_frames = cond_frames;
+    if (keyframe_indices) {
+        if (int(keyframe_indices->size()) != cond_frames) fail("one keyframe index per keyframe is required");
+        l.keyframe_indices = *keyframe_indices;
+    } else if (cond_frames == 2) {
+        l.keyframe_indices = {0, -1};
+    } else {
+        l.keyframe_indices.assign(cond_frames, 0);
+    }
+    if (cond_frames && !valid_keyframe_indices(l.keyframe_indices))
+        fail("FL2VA keyframes must pin the first frame, the last frame, or both (in that order)");
     if (text_tags) {
         if (int(text_tags->size()) != text_len) fail("text tag count does not match text rows");
         l.text_tags = *text_tags;
@@ -364,9 +378,18 @@ std::vector<std::array<double, 3>> packed_positions(const Layout &layout) {
     int r = 0;
     for (int i = 0; i < layout.text_len; ++i) pos[r++] = {double(i), 0.0, 0.0};
     if (layout.cond_blocks.empty()) {
-        for (int i = 0; i < layout.cond_rows; ++i) {
-            const int y = i / (g.latent_w / 2), x = i % (g.latent_w / 2);
-            pos[r++] = {double(layout.text_len), hg[y], wg[x]};
+        // Upstream packed_sequence.py: a first-frame block sits at the video origin, a last-frame block at
+        // origin + (full temporal span) - 5/3, where the span sums 5/3 * (1, 4, 4, 4, 4)[k % 5] over all
+        // latent frames.
+        double total_span = 0;
+        for (int k = 0; k < g.latent_t; ++k) total_span += k % 5 == 0 ? 5.0 / 3 : 20.0 / 3;
+        for (int b = 0; b < layout.cond_frames; ++b) {
+            const int anchor = b < int(layout.keyframe_indices.size()) ? layout.keyframe_indices[b] : 0;
+            const double t = anchor == 0 ? double(layout.text_len) : double(layout.text_len) + total_span - 5.0 / 3;
+            for (int i = 0; i < g.frame_rows; ++i) {
+                const int y = i / (g.latent_w / 2), x = i % (g.latent_w / 2);
+                pos[r++] = {t, hg[y], wg[x]};
+            }
         }
     } else {
         for (size_t img = 0; img < layout.cond_blocks.size(); ++img) {

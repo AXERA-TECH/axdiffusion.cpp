@@ -410,8 +410,15 @@ public:
         if (req.task == Task::txt2video && !req.images.empty())
             fail("txt2video does not accept images; use --task img2video");
         if (req.prompt.empty()) fail("prompt is empty");
-        if (req.task == Task::img2video && req.images.size() != 1)
-            fail("img2video currently accepts exactly one first-frame image");
+        std::vector<int> keyframe_indices;
+        if (req.task == Task::img2video) {
+            if (req.images.size() > 2) fail("img2video takes a first frame, a last frame, or both");
+            keyframe_indices = !req.keyframe_indices.empty() ? req.keyframe_indices
+                               : req.images.size() == 2       ? std::vector<int>{0, -1}
+                                                              : std::vector<int>{0};
+            if (keyframe_indices.size() != req.images.size() || !vhost::valid_keyframe_indices(keyframe_indices))
+                fail("img2video keyframes must be the first frame, the last frame, or both (in that order)");
+        }
         if (is_ref && (req.images.size() < 1 || req.images.size() > 3))
             fail("ref2video accepts one to three reference images, got " + std::to_string(req.images.size()));
         if (!req.loras.empty()) fail("video uses its built-in turbo LoRA; request-specific LoRAs are not supported");
@@ -434,7 +441,10 @@ public:
         rt_->bind_thread();
         Result r;
         const double t_all = now_s();
-        const int cond_frames = req.task == Task::img2video ? 1 : 0;
+        const int cond_frames = req.task == Task::img2video ? int(req.images.size()) : 0;
+        // Every keyframe is cropped/resized to the target canvas and shown to Qwen as its own picture.
+        std::vector<std::array<int, 3>> keyframe_grids(size_t(cond_frames),
+                                                       std::array<int, 3>{1, req.height / 16, req.width / 16});
         std::vector<RefImageState> refs;
         std::vector<std::array<int, 2>> ref_latent_hw;
         std::vector<std::array<int, 3>> ref_grids;
@@ -491,8 +501,9 @@ public:
             return std::min(text_->max_tokens(), dit_rows);
         };
         auto build_presentation = [&](const std::vector<int32_t> &ids) {
-            return is_ref ? make_text_presentation_multi(*tok_, req.prompt, ids, ref_grids)
-                          : make_text_presentation(*tok_, req.prompt, ids, req.width, req.height, cond_frames != 0);
+            if (is_ref) return make_text_presentation_multi(*tok_, req.prompt, ids, ref_grids);
+            if (cond_frames > 1) return make_text_presentation_multi(*tok_, req.prompt, ids, keyframe_grids);
+            return make_text_presentation(*tok_, req.prompt, ids, req.width, req.height, cond_frames != 0);
         };
         auto prompt_ids = truncate_prompt(*tok_, req.prompt, text_capacity(), r.truncated);
         auto pres = build_presentation(prompt_ids);
@@ -501,13 +512,23 @@ public:
             const int overhead = int(pres.ids.size()) - int(prompt_ids.size());
             prompt_ids = truncate_prompt(*tok_, req.prompt, max_text - overhead, r.truncated);
             pres = build_presentation(prompt_ids);
-            if (int(pres.ids.size()) > max_text) fail("prompt template exceeds the DiT text budget");
+            if (int(pres.ids.size()) > max_text) {
+                if (cond_frames > 1)
+                    fail("first+last keyframes at " + std::to_string(req.width) + "x" + std::to_string(req.height) +
+                         " for " + std::to_string(frame_count) +
+                         " frames exceed the longest video sequence; use 3 s, a 4:3/1:1/3:4 canvas, or 480p");
+                fail("prompt template exceeds the DiT text budget");
+            }
         }
         r.token_ids = pres.ids;
         std::string tmpl_text;
         if (is_ref) {
             std::vector<int> per_image;
             for (auto grid : ref_grids) per_image.push_back(grid[1] * grid[2] / (edit::kVitMerge * edit::kVitMerge));
+            tmpl_text = template_text_multi(req.prompt, per_image);
+        } else if (cond_frames > 1) {
+            std::vector<int> per_image;
+            for (auto grid : keyframe_grids) per_image.push_back(grid[1] * grid[2] / (edit::kVitMerge * edit::kVitMerge));
             tmpl_text = template_text_multi(req.prompt, per_image);
         } else {
             tmpl_text = template_text(req.prompt, cond_frames != 0, pres.image_tokens);
@@ -519,8 +540,12 @@ public:
         dump_tensor("token_tags.safetensors", "I64", {int64_t(tags64.size())}, tags64.data(),
                     tags64.size() * sizeof(int64_t));
         Image prepared;
+        std::vector<Image> keyframes_prepared;
         std::vector<uint16_t> text_hidden;
-        if (cond_frames) prepared = edit::resize_lanczos(crop_to_aspect(req.images[0], req.width, req.height), req.width, req.height);
+        for (int i = 0; i < cond_frames; ++i)
+            keyframes_prepared.push_back(
+                edit::resize_lanczos(crop_to_aspect(req.images[i], req.width, req.height), req.width, req.height));
+        if (cond_frames) prepared = keyframes_prepared[0];
         const std::string text_load = debug_load_path("text_hidden");
         if (!text_load.empty()) {
             text_hidden = read_bf16_file(text_load, "AXD_LOAD_text_hidden", "text_encoder_hidden_states");
@@ -555,19 +580,28 @@ public:
             if (!VisionEncoder::available(*dir_) || !text_->supports_vision())
                 fail("img2video text encoding needs the image model's ViT/deepstack kernels");
             if (!vit_) vit_ = std::make_unique<VisionEncoder>(*dir_);
-            std::array<int, 3> grid{};
-            auto px = edit::vit_pixel_values(prepared, grid);
-            auto f = vit_->encode(px, grid[1], grid[2]);
-            vit_pixels = std::move(px);
-            image_grid = grid;
+            std::vector<uint16_t> merger, ds[3];
+            std::vector<std::array<int, 3>> grids;
+            for (int k = 0; k < cond_frames; ++k) {
+                std::array<int, 3> grid{};
+                auto px = edit::vit_pixel_values(keyframes_prepared[k], grid);
+                auto f = vit_->encode(px, grid[1], grid[2]);
+                if (k == 0) {
+                    vit_pixels = std::move(px);
+                    image_grid = grid;
+                }
+                grids.push_back(grid);
+                merger.insert(merger.end(), f.merger.begin(), f.merger.end());
+                for (int d = 0; d < 3; ++d) ds[d].insert(ds[d].end(), f.deepstack[d].begin(), f.deepstack[d].end());
+            }
+            if (cond_frames > 1 && grids != keyframe_grids) fail("keyframe ViT grid disagrees with the presentation");
             TextVision tv;
             for (int i = 0; i < int(pres.mm_types.size()); ++i)
                 if (pres.mm_types[i] == 1) tv.rows.push_back(i);
-            if (f.merger.size() != tv.rows.size() * size_t(kDitTextDim))
+            if (merger.size() != tv.rows.size() * size_t(kDitTextDim))
                 fail("vision tokens do not match the text presentation");
-            tv.merger = f.merger.data();
-            for (int i = 0; i < 3; ++i) tv.deepstack[i] = f.deepstack[i].data();
-            std::vector<std::array<int, 3>> grids = {grid};
+            tv.merger = merger.data();
+            for (int i = 0; i < 3; ++i) tv.deepstack[i] = ds[i].data();
             auto mrope = edit::mrope_positions(
                 edit::Presentation{pres.ids, pres.tags, pres.mm_types}, grids);
             text_hidden = text_->encode(pres.ids, &mrope, &tv);
@@ -594,7 +628,7 @@ public:
                 dump_tensor("prepared_image_" + std::to_string(i) + "_uint8.safetensors", "U8",
                             {refs[i].height, refs[i].width, 3}, refs[i].prepared.rgb.data(),
                             refs[i].prepared.rgb.size());
-        } else if (cond_frames && !vit_pixels.empty()) {
+        } else if (cond_frames == 1 && !vit_pixels.empty()) {
             auto px_bf16 = to_bf16(vit_pixels);
             dump_bf16("pixel_values.safetensors", {int64_t(px_bf16.size() / 1536), 1536}, px_bf16);
             std::vector<int64_t> grid64(image_grid.begin(), image_grid.end());
@@ -674,33 +708,40 @@ public:
                 cond_rows = read_float_file(load_rows, "AXD_LOAD_keyframe_cond_rows",
                                             "keyframe_noisy_latent_rows");
             } else {
-                keyframe_latent = encode_or_load_keyframe(prepared, g, r);
-                keyframe_clean_rows =
-                    vhost::patchify_video(keyframe_latent, vhost::kLatentChannels, 1, g.latent_h, g.latent_w);
-                // The visual-condition noise draw uses the request seed (upstream condition_noise.py),
-                // independently of the fixed keyframe-posterior sampling seed.
-                TorchGenerator gen(req.seed);
-                auto noise_raw = gen.randn(size_t(vhost::kLatentChannels) * (g.latent_t + 1) * g.latent_h * g.latent_w);
-                auto first = vhost::first_frame_of_noise(noise_raw, vhost::kLatentChannels, g.latent_t + 1,
-                                                         g.latent_h, g.latent_w);
-                auto noise = vhost::patchify_video(first, vhost::kLatentChannels, 1, g.latent_h, g.latent_w);
-                keyframe_noisy_rows = vhost::condition_noise_aug(keyframe_clean_rows, noise, 0.999);
+                if (cond_frames > 1 && !debug_load_path("keyframe_latent").empty())
+                    fail("AXD_LOAD_keyframe_latent supports a single keyframe");
+                for (int k = 0; k < cond_frames; ++k) {
+                    auto latent = encode_or_load_keyframe(keyframes_prepared[k], g, r);
+                    auto clean = vhost::patchify_video(latent, vhost::kLatentChannels, 1, g.latent_h, g.latent_w);
+                    // The visual-condition noise uses the request seed (upstream condition_noise.py): a fresh
+                    // generator per keyframe drawing latent_t + keyframe-count frames, keeping frame zero.
+                    TorchGenerator gen(req.seed);
+                    const int draw = g.latent_t + cond_frames;
+                    auto noise_raw = gen.randn(size_t(vhost::kLatentChannels) * draw * g.latent_h * g.latent_w);
+                    auto first = vhost::first_frame_of_noise(noise_raw, vhost::kLatentChannels, draw, g.latent_h,
+                                                             g.latent_w);
+                    auto noise = vhost::patchify_video(first, vhost::kLatentChannels, 1, g.latent_h, g.latent_w);
+                    auto noisy = vhost::condition_noise_aug(clean, noise, 0.999);
+                    keyframe_latent.insert(keyframe_latent.end(), latent.begin(), latent.end());
+                    keyframe_clean_rows.insert(keyframe_clean_rows.end(), clean.begin(), clean.end());
+                    keyframe_noisy_rows.insert(keyframe_noisy_rows.end(), noisy.begin(), noisy.end());
+                }
                 cond_rows = keyframe_noisy_rows;
                 keyframe_clean_hidden = vhost::linear_bf16(keyframe_clean_rows, vhost::kPatchDim,
                                                            dit_w_->video_w, dit_w_->video_b, kDitHidden);
                 keyframe_noisy_hidden = vhost::linear_bf16(keyframe_noisy_rows, vhost::kPatchDim,
                                                            dit_w_->video_w, dit_w_->video_b, kDitHidden);
             }
-            if (cond_rows.size() != size_t(g.frame_rows) * vhost::kPatchDim)
+            if (cond_rows.size() != size_t(cond_frames) * g.frame_rows * vhost::kPatchDim)
                 fail("keyframe condition rows have the wrong shape");
             if (!keyframe_clean_rows.empty()) {
-                dump_f32("keyframe_latent_rows.safetensors", {int64_t(g.frame_rows), vhost::kPatchDim},
+                dump_f32("keyframe_latent_rows.safetensors", {int64_t(cond_frames) * g.frame_rows, vhost::kPatchDim},
                          keyframe_clean_rows);
-                dump_f32("keyframe_noisy_latent_rows.safetensors", {int64_t(g.frame_rows), vhost::kPatchDim},
+                dump_f32("keyframe_noisy_latent_rows.safetensors", {int64_t(cond_frames) * g.frame_rows, vhost::kPatchDim},
                          keyframe_noisy_rows);
-                dump_bf16("keyframe_clean_hidden_rows.safetensors", {int64_t(g.frame_rows), kDitHidden},
+                dump_bf16("keyframe_clean_hidden_rows.safetensors", {int64_t(cond_frames) * g.frame_rows, kDitHidden},
                           keyframe_clean_hidden);
-                dump_bf16("keyframe_hidden_rows.safetensors", {int64_t(g.frame_rows), kDitHidden},
+                dump_bf16("keyframe_hidden_rows.safetensors", {int64_t(cond_frames) * g.frame_rows, kDitHidden},
                           keyframe_noisy_hidden);
             }
         }
@@ -814,16 +855,16 @@ public:
                     prepared.rgb.size());
                 if (!keyframe_latent.empty())
                     add("keyframe_latent_normalized", "F32",
-                        {1, vhost::kLatentChannels, 1, g.latent_h, g.latent_w}, keyframe_latent.data(),
+                        {int64_t(cond_frames), vhost::kLatentChannels, 1, g.latent_h, g.latent_w}, keyframe_latent.data(),
                         keyframe_latent.size() * 4);
                 if (!keyframe_clean_rows.empty()) {
-                    add("keyframe_latent_rows", "F32", {int64_t(g.frame_rows), vhost::kPatchDim},
+                    add("keyframe_latent_rows", "F32", {int64_t(cond_frames) * g.frame_rows, vhost::kPatchDim},
                         keyframe_clean_rows.data(), keyframe_clean_rows.size() * 4);
-                    add("keyframe_noisy_latent_rows", "F32", {int64_t(g.frame_rows), vhost::kPatchDim},
+                    add("keyframe_noisy_latent_rows", "F32", {int64_t(cond_frames) * g.frame_rows, vhost::kPatchDim},
                         keyframe_noisy_rows.data(), keyframe_noisy_rows.size() * 4);
-                    add("keyframe_clean_hidden_rows", "BF16", {int64_t(g.frame_rows), kDitHidden},
+                    add("keyframe_clean_hidden_rows", "BF16", {int64_t(cond_frames) * g.frame_rows, kDitHidden},
                         keyframe_clean_hidden.data(), keyframe_clean_hidden.size() * 2);
-                    add("keyframe_hidden_rows", "BF16", {int64_t(g.frame_rows), kDitHidden},
+                    add("keyframe_hidden_rows", "BF16", {int64_t(cond_frames) * g.frame_rows, kDitHidden},
                         keyframe_noisy_hidden.data(), keyframe_noisy_hidden.size() * 2);
                 }
             }
@@ -848,7 +889,8 @@ public:
         VideoDit::Timing dt;
         t0 = now_s();
         auto dres = dit_->run(text_hidden, int(pres.ids.size()), g, cond_frames, ref_latent_hw, pres.tags, cond_rows,
-                              video_rows, audio_rows, steps, use_lora, dt, &progress, "denoise", &refined_text);
+                              video_rows, audio_rows, steps, use_lora, dt, &progress, "denoise", &refined_text,
+                              cond_frames ? &keyframe_indices : nullptr);
         r.seconds["dit"] = now_s() - t0;
         r.seconds["dit_prepare"] = dt.prepare;
         r.seconds["dit_steps"] = dt.steps;
@@ -857,6 +899,7 @@ public:
         r.metrics["tokens"] = double(pres.ids.size());
         r.metrics["vision_tokens"] = pres.image_tokens;
         if (is_ref) r.metrics["reference_images"] = int(refs.size());
+        if (cond_frames) r.metrics["keyframes"] = cond_frames;
         r.metrics["steps"] = steps;
         r.metrics["lora"] = use_lora ? 1.0 : 0.0;
         for (size_t i = 0; i < dt.step_seconds.size(); ++i)

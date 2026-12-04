@@ -165,7 +165,9 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
 
 /* ---------- video ---------- */
 .vmode-note{font-size:12px;color:var(--muted);margin-top:7px}
-.vframe-preview{position:relative;width:min(100%,240px);aspect-ratio:16/9;margin-bottom:9px;background:var(--field);border:1px solid var(--line);border-radius:6px;overflow:hidden;animation:pop .22s ease-out}
+.vframes{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media (max-width:520px){.vframes{grid-template-columns:1fr}}
+.vframe-preview{position:relative;width:100%;aspect-ratio:16/9;margin-bottom:9px;background:var(--field);border:1px solid var(--line);border-radius:6px;overflow:hidden;animation:pop .22s ease-out}
 .vframe-preview img{width:100%;height:100%;object-fit:cover;display:block}
 .vframe-preview button{position:absolute;top:6px;right:6px;width:24px;height:24px;border-radius:50%;border:0;background:var(--deep);color:#fff;font-size:14px;line-height:24px;padding:0}
 .vframe-preview button:hover{background:var(--bad)}
@@ -340,14 +342,27 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
     </div>
 
     <div class="field" id="vFrameField" hidden>
-      <div class="name"><span>首帧图</span><span class="aux">一张</span></div>
-      <div class="vframe-preview" id="vFramePreview" hidden>
-        <img id="vFrameImg" alt="首帧预览">
-        <button id="vFrameClear" type="button" title="清除首帧图" aria-label="清除首帧图">×</button>
+      <div class="vframes">
+        <div class="vframe-slot">
+          <div class="name"><span>首帧图</span></div>
+          <div class="vframe-preview" id="vFramePreview" hidden>
+            <img id="vFrameImg" alt="首帧预览">
+            <button id="vFrameClear" type="button" title="清除首帧图" aria-label="清除首帧图">×</button>
+          </div>
+          <div class="drop" id="vDrop" tabindex="0" role="button">拖入、粘贴或点击选择首帧图</div>
+          <input id="vFile" type="file" accept="image/*" hidden>
+        </div>
+        <div class="vframe-slot">
+          <div class="name"><span>尾帧图</span><span class="aux">可选</span></div>
+          <div class="vframe-preview" id="vLastPreview" hidden>
+            <img id="vLastImg" alt="尾帧预览">
+            <button id="vLastClear" type="button" title="清除尾帧图" aria-label="清除尾帧图">×</button>
+          </div>
+          <div class="drop" id="vLastDrop" tabindex="0" role="button">拖入或点击选择尾帧图</div>
+          <input id="vLastFile" type="file" accept="image/*" hidden>
+        </div>
       </div>
-      <div class="drop" id="vDrop" tabindex="0" role="button">拖入、粘贴或点击选择一张首帧图</div>
-      <input id="vFile" type="file" accept="image/*" hidden>
-      <div class="note">图片比例和所选画幅不同时会居中裁切；生成的视频从这张图开始。</div>
+      <div class="note">首帧、尾帧至少选一张；两张都选时视频从首帧过渡到尾帧，适合控制分镜。图片比例和所选画幅不同时会居中裁切。</div>
     </div>
 
     <div class="field" id="vRefField" hidden>
@@ -841,11 +856,11 @@ addEventListener('resize', () => fitFrame());
   if (!app) return;
 
   const STAGE_NAMES = {
-    text_encoder: '文本编码', text_refiner: '文本编码', keyframe: '首帧编码', reference: '参考图编码', noise: '去噪',
+    text_encoder: '文本编码', text_refiner: '文本编码', keyframe: '关键帧编码', reference: '参考图编码', noise: '去噪',
     denoise: '去噪', vae: '视频解码', audio_vae: '音频解码', done: '封装'
   };
   const ESTIMATES = {'480|3': [70, 100], '480|5': [170, 170], '768|5': [540, 540]};
-  const V = {mode: 'txt2video', tasks: [], presets: [], preset: null, frame: null, refs: [], running: false,
+  const V = {mode: 'txt2video', tasks: [], presets: [], preset: null, frame: null, last: null, refs: [], running: false,
              lastProgress: 0, timer: 0, t0: 0, items: [], current: null};
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const secs = s => {
@@ -889,11 +904,11 @@ addEventListener('resize', () => fitFrame());
     });
     $('#vFrameField').hidden = V.mode !== 'img2video';
     $('#vRefField').hidden = V.mode !== 'ref2video';
-    $('#vModeNote').textContent = V.mode === 'img2video' ? '从上传的首帧图开始生成，同时生成声音。'
+    $('#vModeNote').textContent = V.mode === 'img2video' ? '从首帧图开始、或收在尾帧图上生成，同时生成声音。'
       : V.mode === 'ref2video' ? '用 1–3 张参考图描述人物、物体或场景，按上传顺序送入模型。'
       : '用文字描述画面，同时生成声音。';
     drawPresets();
-    $('#vGo').textContent = V.mode === 'img2video' ? '从首帧生成视频'
+    $('#vGo').textContent = V.mode === 'img2video' ? (V.frame && V.last ? '从首尾帧生成视频' : V.last ? '从尾帧生成视频' : '从首帧生成视频')
       : V.mode === 'ref2video' ? '用参考图生成视频' : '生成视频';
   }
 
@@ -924,6 +939,20 @@ addEventListener('resize', () => fitFrame());
     $('#vFramePreview').hidden = !V.frame;
     if (V.frame) $('#vFrameImg').src = V.frame;
     $('#vDrop').hidden = !!V.frame;
+    if (V.mode === 'img2video' && !V.running) drawModes();
+  }
+  function setLast(dataUrl){
+    V.last = dataUrl || null;
+    $('#vLastPreview').hidden = !V.last;
+    if (V.last) $('#vLastImg').src = V.last;
+    $('#vLastDrop').hidden = !!V.last;
+    if (V.mode === 'img2video' && !V.running) drawModes();
+  }
+  async function addLast(files){
+    const f = [...files].find(x => x.type && x.type.startsWith('image/'));
+    if (!f) return;
+    setLast(await readUrl(f));
+    setMsg('');
   }
   const readUrl = f => new Promise((ok, bad) => {
     const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = bad; r.readAsDataURL(f);
@@ -1110,7 +1139,7 @@ addEventListener('resize', () => fitFrame());
     const prompt = $('#vPrompt').value.trim();
     if (!prompt) { setMsg('先写一段画面描述'); $('#vPrompt').focus(); return; }
     if (!V.preset) { setMsg('服务端没有可用的视频预设'); return; }
-    if (V.mode === 'img2video' && !V.frame) { setMsg('首帧生视频需要先选择一张首帧图'); $('#vDrop').focus(); return; }
+    if (V.mode === 'img2video' && !V.frame && !V.last) { setMsg('首帧生视频需要先选择首帧图或尾帧图'); $('#vDrop').focus(); return; }
     if (V.mode === 'ref2video' && (V.refs.length < 1 || V.refs.length > 3)) {
       setMsg('参考图生视频需要 1–3 张参考图'); $('#vRefDrop').focus(); return;
     }
@@ -1127,7 +1156,8 @@ addEventListener('resize', () => fitFrame());
     try {
       const seedText = $('#vSeed').value.trim();
       const conditions = V.mode === 'img2video'
-        ? [{type: 'image', role: 'keyframe', frame_index: 0, uri: V.frame}]
+        ? [V.frame && {type: 'image', role: 'keyframe', frame_index: 0, uri: V.frame},
+           V.last && {type: 'image', role: 'keyframe', frame_index: -1, uri: V.last}].filter(Boolean)
         : V.mode === 'ref2video' ? V.refs.map(uri => ({type: 'image', role: 'reference', uri})) : [];
       const body = {
         task: V.mode, prompt, conditions,
@@ -1197,6 +1227,13 @@ addEventListener('resize', () => fitFrame());
   ['dragleave', 'drop'].forEach(t => $('#vDrop').addEventListener(t, e => { e.preventDefault(); $('#vDrop').classList.remove('over'); }));
   $('#vDrop').addEventListener('drop', e => addFrame(e.dataTransfer.files).catch(() => setMsg('读取首帧图失败')));
   $('#vFrameClear').onclick = () => setFrame(null);
+  $('#vLastClear').onclick = () => setLast(null);
+  $('#vLastDrop').onclick = () => $('#vLastFile').click();
+  $('#vLastDrop').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#vLastFile').click(); } };
+  $('#vLastFile').onchange = e => { addLast(e.target.files).catch(() => setMsg('读取尾帧图失败')); e.target.value = ''; };
+  ['dragenter', 'dragover'].forEach(t => $('#vLastDrop').addEventListener(t, e => { e.preventDefault(); $('#vLastDrop').classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(t => $('#vLastDrop').addEventListener(t, e => { e.preventDefault(); $('#vLastDrop').classList.remove('over'); }));
+  $('#vLastDrop').addEventListener('drop', e => addLast(e.dataTransfer.files).catch(() => setMsg('读取尾帧图失败')));
   $('#vRefDrop').onclick = () => $('#vRefFiles').click();
   $('#vRefDrop').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('#vRefFiles').click(); } };
   $('#vRefFiles').onchange = e => { addRefs(e.target.files).catch(() => setMsg('读取参考图失败')); e.target.value = ''; };
@@ -1208,7 +1245,8 @@ addEventListener('resize', () => fitFrame());
     const fs = [...((e.clipboardData && e.clipboardData.files) || [])];
     if (!fs.length) return;
     e.preventDefault();
-    if (V.mode === 'img2video') addFrame(fs).catch(() => setMsg('读取首帧图失败'));
+    if (V.mode === 'img2video' && V.frame && !V.last) addLast(fs).catch(() => setMsg('读取尾帧图失败'));
+    else if (V.mode === 'img2video') addFrame(fs).catch(() => setMsg('读取首帧图失败'));
     else addRefs(fs).catch(() => setMsg('读取参考图失败'));
   });
   document.addEventListener('keydown', e => {

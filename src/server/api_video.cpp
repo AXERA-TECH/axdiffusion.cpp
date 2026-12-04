@@ -254,8 +254,9 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
             r.frames = frames_for_duration(duration);
             r.fps = float(kVideoFps);
 
-            // conditions: img2video uses one keyframe; ref2video consumes all
-            // role=reference images in array order.
+            // conditions: img2video takes keyframes with frame_index 0 (first, the default) and/or -1 (last);
+            // ref2video consumes all role=reference images in array order.
+            std::vector<std::pair<int, Image>> keyframes;
             if (b.contains("conditions") && b["conditions"].is_array()) {
                 for (auto &c : b["conditions"]) {
                     const std::string type = c.value("type", std::string("image"));
@@ -268,10 +269,22 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
                     if (r.task == Task::img2video && role != "keyframe" && role != "reference") continue;
                     if (r.task == Task::ref2video && role != "reference") continue;
                     if (r.task != Task::img2video && r.task != Task::ref2video) continue;
-                    if (r.task == Task::img2video && c.contains("frame_index") && c["frame_index"].get<int>() != 0)
+                    if (r.task == Task::img2video) {
+                        const int fi = c.contains("frame_index") ? c["frame_index"].get<int>() : 0;
+                        if (fi != 0 && fi != -1)
+                            return json_error(res, 400, "img2video frame_index must be 0 (first frame) or -1 (last frame)");
+                        for (auto &k : keyframes)
+                            if (k.first == fi) return json_error(res, 400, "img2video got two keyframes for the same frame_index");
+                        keyframes.emplace_back(fi, image_from_condition(c, ctx.out_dir));
                         continue;
+                    }
                     r.images.push_back(image_from_condition(c, ctx.out_dir));
                 }
+            }
+            std::sort(keyframes.begin(), keyframes.end(), [](auto &a, auto &b) { return a.first > b.first; });
+            for (auto &k : keyframes) {
+                r.keyframe_indices.push_back(k.first);
+                r.images.push_back(std::move(k.second));
             }
             // Compatibility: input_reference may carry the first frame directly.
             if (r.images.empty() && b.contains("input_reference") && b["input_reference"].is_string()) {
@@ -279,9 +292,7 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
                 r.images.push_back(image_from_condition(c, ctx.out_dir));
             }
             if (r.task == Task::img2video && r.images.empty())
-                return json_error(res, 400, "img2video needs one keyframe image in conditions");
-            if (r.task == Task::img2video && r.images.size() > 1)
-                return json_error(res, 400, "img2video currently accepts one keyframe image");
+                return json_error(res, 400, "img2video needs a first-frame (frame_index 0) or last-frame (frame_index -1) image in conditions");
             if (r.task == Task::ref2video && r.images.empty())
                 return json_error(res, 400, "ref2video needs one to three reference images in conditions");
             if (r.task == Task::ref2video && r.images.size() > 3)
