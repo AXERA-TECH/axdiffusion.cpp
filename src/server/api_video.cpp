@@ -35,6 +35,33 @@ std::string primary_extension(const char *path) {
     return dot == std::string::npos ? std::string() : s.substr(dot + 1);
 }
 
+std::string base_name(const std::string &path) { return std::filesystem::path(path).filename().string(); }
+
+// Readable, time-sortable file stem: <task>_<YYYYmmdd-HHMMSS>_<WxH>_<N>s_seed<seed>, using the local time the
+// job was submitted (e.g. txt2video_20261204-153012_1344x768_5s_seed11).  Caller holds the queue lock.
+std::mutex stem_mu;
+std::map<std::string, std::string> stem_cache;  // job id -> file stem, fixed the first time it is asked for
+
+std::string video_file_stem(const Job &x) {
+    std::lock_guard<std::mutex> lk(stem_mu);
+    auto it = stem_cache.find(x.id);
+    if (it != stem_cache.end()) return it->second;
+    const std::time_t t = std::time_t(std::time(nullptr) - (now_s() - x.created));
+    std::tm tm{};
+#ifdef _WIN32
+    localtime_s(&tm, &t);
+#else
+    localtime_r(&t, &tm);
+#endif
+    char ts[32];
+    std::strftime(ts, sizeof(ts), "%Y%m%d-%H%M%S", &tm);
+    const int frames = x.request.frames > 0 ? x.request.frames : 3 * kVideoFps;
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "%s_%s_%dx%d_%ds_seed%llu", task_name(x.request.task), ts, x.request.width,
+                  x.request.height, int(std::lround(double(frames) / kVideoFps)), (unsigned long long)x.request.seed);
+    return stem_cache[x.id] = buf;
+}
+
 std::string content_type_for(const std::string &path) {
     const std::string ext = primary_extension(path.c_str());
     if (ext == "mp4" || ext == "m4v") return "video/mp4";
@@ -105,13 +132,14 @@ int progress_percent(const Job &j) {
 
 nlohmann::json video_json(ServerContext &ctx, const std::shared_ptr<Job> &job, bool with_files) {
     nlohmann::json j = {{"id", ""}, {"object", "video"}, {"status", "queued"}, {"progress", 0}, {"created_at", 0}};
-    std::string id;
+    std::string id, stem;
     ctx.queue.read(job, [&](Job &x) {
         id = x.id;
         const double now = now_s();
         const auto wall = [&](double t) { return int64_t(std::time(nullptr) - (now - t)); };
         const int frames = x.request.frames > 0 ? x.request.frames : frames_for_duration(3.0);
         const double seconds = std::round(100.0 * frames / kVideoFps) / 100.0;
+        stem = video_file_stem(x);
         j = {{"id", x.id},
              {"object", "video"},
              {"model", ctx.model_name},
@@ -145,6 +173,8 @@ nlohmann::json video_json(ServerContext &ctx, const std::shared_ptr<Job> &job, b
         std::lock_guard<std::mutex> lk(media_mu);
         auto it = media_cache.find(id);
         j["content_type"] = it == media_cache.end() ? preferred_video_content_type() : content_type_for(it->second);
+        j["filename"] = it != media_cache.end() ? base_name(it->second)
+                                                 : stem + (j["content_type"] == "video/mp4" ? ".mp4" : ".avi");
     }
     return j;
 }
@@ -158,12 +188,19 @@ std::string ensure_media(ServerContext &ctx, const std::shared_ptr<Job> &job) {
         if (it != media_cache.end()) return it->second;
     }
     bool done = false;
-    ctx.queue.read(job, [&](Job &x) { done = x.state == JobState::done; });
+    std::string name;
+    ctx.queue.read(job, [&](Job &x) {
+        done = x.state == JobState::done;
+        name = video_file_stem(x);
+    });
     if (!done) fail("video is not ready");
     const Result &r = job->result;
     if (r.video.frames.empty()) fail("video result has no frames");
     std::filesystem::create_directories(ctx.out_dir);
-    const std::string stem = ctx.out_dir + "/video_" + job->id;
+    // Never overwrite an earlier file (a restarted server can repeat a name within the same second).
+    std::string stem = ctx.out_dir + "/" + name;
+    for (int k = 2; std::filesystem::exists(stem + ".mp4") || std::filesystem::exists(stem + ".avi"); ++k)
+        stem = ctx.out_dir + "/" + name + "_" + std::to_string(k);
     auto mo = write_video_media(stem + ".mp4", r.video, r.audio);
     std::string primary = mo.files.empty() ? std::string() : mo.files.front();
     if (primary.empty()) fail("could not write video output");
@@ -205,7 +242,8 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
             // which canvases can actually run is decided by the model's presets (Sol decoder kernels).
             nlohmann::json target = b.value("target", nlohmann::json::object());
             const int short_edge = target.value("short_edge", 480);
-            if (short_edge != 480 && short_edge != 768) return json_error(res, 400, "short_edge must be 480 or 768");
+            if (short_edge != 240 && short_edge != 360 && short_edge != 480 && short_edge != 768)
+                return json_error(res, 400, "short_edge must be 240, 360, 480 or 768");
             std::string aspect = target.value("aspect_ratio", std::string("auto"));
             const auto &ratios = vhost::video_aspect_ratios();
             if (aspect != "auto" && std::find(ratios.begin(), ratios.end(), aspect) == ratios.end())
@@ -251,7 +289,7 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
 
             // auto: txt2video/ref2video use 16:9 (upstream task default); img2video at 768 follows the keyframe,
             // snapped to the closest listed ratio because decoder kernels exist only for those canvases.  The
-            // 480 class (ours, not upstream) is 16:9 only.
+            // 480/360/240 classes (ours, not upstream) are 16:9 only.
             if (aspect == "auto")
                 aspect = r.task == Task::img2video && short_edge == 768
                              ? vhost::nearest_video_aspect(r.images[0].width, r.images[0].height)
@@ -303,6 +341,7 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
             std::ifstream f(path, std::ios::binary);
             if (!f) return json_error(res, 404, "video file missing");
             std::string bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            res.set_header("Content-Disposition", "inline; filename=\"" + base_name(path) + "\"");
             res.set_content(bytes, content_type_for(path));
         } catch (const std::exception &e) {
             json_error(res, 409, e.what());

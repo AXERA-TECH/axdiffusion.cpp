@@ -227,11 +227,13 @@ std::array<int, 2> video_canvas(int short_edge, double aspect_w, double aspect_h
     const double ratio = aspect_w / aspect_h;
     if (ratio < 0.25 || ratio > 4.0) fail("video aspect ratio must be within 1:4..4:1");
     // The area cap is the 16:9 canvas of this short edge: 768x1344 upstream (MINIMAX_H3_MAX_PIXELS); our extra
-    // 480 class uses its 864x480 canvas.
+    // 480/360/240 classes (16:9 only) use their own 16:9 canvas.
     int cap_w = 0;
     if (short_edge == 768) cap_w = 1344;
     else if (short_edge == 480) cap_w = 864;
-    else fail("video short edge must be 480 or 768");
+    else if (short_edge == 360) cap_w = 640;
+    else if (short_edge == 240) cap_w = 427;
+    else fail("video short edge must be 240, 360, 480 or 768");
     const double max_pixels = double(short_edge) * cap_w;
     double w = ratio >= 1.0 ? short_edge * ratio : short_edge;
     double h = ratio >= 1.0 ? short_edge : short_edge / ratio;
@@ -260,7 +262,10 @@ std::string nearest_video_aspect(int width, int height) {
 
 bool valid_preset(int width, int height, double duration) {
     if (duration != 3 && duration != 5) return false;
-    if (width == 864 && height == 480) return true;
+    for (int se : {480, 360, 240}) {
+        const auto c = video_canvas(se, 16, 9);
+        if (c[0] == width && c[1] == height) return true;
+    }
     for (const auto &a : video_aspect_ratios()) {
         int w = 0, h = 0;
         parse_aspect_ratio(a, w, h);

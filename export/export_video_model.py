@@ -516,10 +516,10 @@ def write_config(out: Path, entries: list[dict], image_link: str, vae_link: str,
         return include_sol and geometry in sol_geoms
 
     # Canvases follow upstream adapt_shape_v1 (768 short edge, 768x1344 area cap, nearest 32 px per axis) for the
-    # upstream aspect-ratio list; the 480 class is ours and 16:9 only.  A preset is usable once its Sol geometry
+    # upstream aspect-ratio list; the 480/360/240 classes are ours and 16:9 only.  A preset is usable once its Sol geometry
     # (latent T x H/16 x W/16) is in the model directory.
     def canvas(short_edge: int, aw: int, ah: int) -> tuple[int, int]:
-        cap_w = {768: 1344, 480: 864}[short_edge]
+        cap_w = {768: 1344, 480: 864, 360: 640, 240: 427}[short_edge]
         r = aw / ah
         w, h = (short_edge * r, short_edge) if r >= 1 else (short_edge, short_edge / r)
         if w * h > short_edge * cap_w:
@@ -529,7 +529,7 @@ def write_config(out: Path, entries: list[dict], image_link: str, vae_link: str,
 
     timing = {3: (73, 22, 122), 5: (124, 37, 207)}
     plist = []
-    for short_edge, ratios in ((480, ["16:9"]), (768, ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"])):
+    for short_edge, ratios in ((240, ["16:9"]), (360, ["16:9"]), (480, ["16:9"]), (768, ["21:9", "16:9", "4:3", "1:1", "3:4", "9:16"])):
         for ratio in ratios:
             w, h = canvas(short_edge, *map(int, ratio.split(":")))
             for dur, (frames, lt, at) in timing.items():

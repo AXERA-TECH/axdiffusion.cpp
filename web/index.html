@@ -854,17 +854,20 @@ addEventListener('resize', () => fitFrame());
     const m = Math.floor(s / 60), r = Math.round(s % 60);
     return r ? m + ' 分 ' + r + ' 秒' : m + ' 分钟';
   };
+  // Nominal short edge of a preset: 416x256 is the 240p class, 640x352 the 360p class.
+  const shortEdge = p => [768, 480, 360, 240].reduce((b, s) =>
+    Math.abs(s - Math.min(p.width, p.height)) < Math.abs(b - Math.min(p.width, p.height)) ? s : b);
   const presetKey = p => p.width + 'x' + p.height + '|' + p.duration_seconds;
   // The output aspect ratios the server accepts; a preset's canvas is the 32 px rounding of one of them.
   const ASPECTS = [['21:9', 21 / 9], ['16:9', 16 / 9], ['4:3', 4 / 3], ['1:1', 1], ['3:4', 3 / 4], ['9:16', 9 / 16]];
   const aspectOf = p => ASPECTS.reduce((b, a) =>
     Math.abs(Math.log(a[1] * p.height / p.width)) < Math.abs(Math.log(b[1] * p.height / p.width)) ? a : b)[0];
-  const presetText = p => Math.min(p.width, p.height) + 'p ' + aspectOf(p) + ' · ' + Number(p.duration_seconds) + ' 秒';
+  const presetText = p => shortEdge(p) + 'p ' + aspectOf(p) + ' · ' + Number(p.duration_seconds) + ' 秒';
   const estimate = p => {
     // Ref2VA has not been timed on the board yet (extra ViT + per-image VAE
     // passes), so do not show an estimate derived from another task.
     if (V.mode === 'ref2video') return '';
-    const e = ESTIMATES[Math.min(p.width, p.height) + '|' + Number(p.duration_seconds)];
+    const e = ESTIMATES[shortEdge(p) + '|' + Number(p.duration_seconds)];
     if (!e) return '';
     return '约 ' + secs(V.mode === 'txt2video' ? e[0] : e[1]);
   };
@@ -992,7 +995,7 @@ addEventListener('resize', () => fitFrame());
     const [w, h] = parseSize(j.size);
     return {
       id: j.id, prompt: j.prompt || '', url: j.url || ('/v1/videos/' + encodeURIComponent(j.id) + '/content'),
-      content_type: j.content_type || '', seed: j.seed, elapsed_seconds: j.elapsed_seconds,
+      content_type: j.content_type || '', filename: j.filename || '', seed: j.seed, elapsed_seconds: j.elapsed_seconds,
       width: w, height: h, duration_seconds: j.seconds, created_at: j.created_at || 0, poster: ''
     };
   }
@@ -1000,7 +1003,7 @@ addEventListener('resize', () => fitFrame());
   function fileExt(item){ return isMp4(item) ? 'mp4' : 'avi'; }
 
   function downloadLink(item){
-    const name = 'axdiffusion_video_' + (item.seed == null ? item.id : item.seed) + '.' + fileExt(item);
+    const name = item.filename || ('axdiffusion_video_' + (item.seed == null ? item.id : item.seed) + '.' + fileExt(item));
     $('#vDownload').href = item.url; $('#vDownload').download = name;
     $('#vNoticeDl').href = item.url; $('#vNoticeDl').download = name;
   }
@@ -1128,7 +1131,7 @@ addEventListener('resize', () => fitFrame());
         : V.mode === 'ref2video' ? V.refs.map(uri => ({type: 'image', role: 'reference', uri})) : [];
       const body = {
         task: V.mode, prompt, conditions,
-        target: {short_edge: Math.min(V.preset.width, V.preset.height) >= 672 ? 768 : 480, aspect_ratio: aspectOf(V.preset),
+        target: {short_edge: shortEdge(V.preset), aspect_ratio: aspectOf(V.preset),
                  duration_seconds: Number(V.preset.duration_seconds)},
         steps: 4
       };

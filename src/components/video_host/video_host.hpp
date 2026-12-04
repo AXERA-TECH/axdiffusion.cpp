@@ -139,7 +139,8 @@ const std::vector<std::string> &video_aspect_ratios();
 // Parse "W:H" with positive integers; false on anything else.
 bool parse_aspect_ratio(const std::string &text, int &w, int &h);
 // Upstream adapt_shape_v1 canvas: nominal short edge `short_edge`, area capped at the 16:9 canvas of that
-// short edge (768 -> 1344x768, 480 -> 864x480; no other short edge), both axes rounded to the nearest multiple of 32.
+// short edge (768 -> 1344x768, 480 -> 864x480, 360 -> 640x352, 240 -> 416x256; no other short edge), both axes
+// rounded to the nearest multiple of 32.
 // The ratio must lie within 1:4..4:1.  Returns {width, height}.
 std::array<int, 2> video_canvas(int short_edge, double aspect_w, double aspect_h);
 // The listed aspect ratio closest to width:height (by log ratio).

@@ -120,9 +120,10 @@
 `ref2video` 只由带该任务的独立 Ref2VA 模型目录提供，FL2VA 目录不会开放它。
 
 - `conditions[].uri` 可以是 `data:` URI、纯 base64，或服务端可读的图片路径；也兼容顶层 `input_reference`。
-- `target.short_edge` 为 `768` 或 `480`。`768` 与上游一致：`aspect_ratio` 可选 `21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16`，
+- `target.short_edge` 为 `768`、`480`、`360` 或 `240`。`768` 与上游一致：`aspect_ratio` 可选 `21:9`、`16:9`、`4:3`、`1:1`、`3:4`、`9:16`，
   画布按短边 768、面积不超过 1344×768、宽高各自就近取 32 的倍数，依次为 1536×672、1344×768、1024×768、768×768、
-  768×1024、768×1344。`480` 只有 `16:9`（864×480）。
+  768×1024、768×1344。`480`、`360`、`240` 只有 `16:9`，分别是 864×480、640×352、416×256
+  （240 按同一取整规则得到 256 高）。
 - `aspect_ratio` 缺省或为 `auto` 时：文生视频、参考图生视频用 `16:9`；首帧生视频在 768 下取最接近首帧图比例的一档，
   再把首帧居中裁到该比例。
 - `duration_seconds` 支持 `3` 与 `5`。所选画布和时长在模型目录里没有对应的视频解码 kernel 时，请求直接返回 400；
@@ -140,11 +141,13 @@
 {"id": "job_000001_1a2b3c4d", "object": "video", "model": "MiniMax-H3-AX8860",
  "status": "completed", "progress": 100, "size": "864x480", "seconds": 3.04,
  "stage": "done", "progress_detail": {"step": 1, "total": 1},
- "content_type": "video/mp4", "seed": 42, "elapsed_seconds": 70.25,
+ "content_type": "video/mp4", "filename": "txt2video_20261204-153012_864x480_3s_seed42.mp4",
+ "seed": 42, "elapsed_seconds": 70.25,
  "url": "/v1/videos/job_000001_1a2b3c4d/content", "completed_at": 1760000000}
 ```
 
-完成的 job 带 `content_type`（`video/mp4`；没有可用 ffmpeg 或转封装失败时为 `video/x-msvideo`）、实际使用的
+完成的 job 带 `filename`（服务端 `--out-dir` 里的文件名，格式 `<任务>_<提交时间>_<宽x高>_<时长>_seed<种子>`，
+同名时追加 `_2`；`/content` 响应的 `Content-Disposition` 也用它）、`content_type`（`video/mp4`；没有可用 ffmpeg 或转封装失败时为 `video/x-msvideo`）、实际使用的
 `seed`，以及从开始运行到完成的 `elapsed_seconds`（秒）。媒体文件在首次请求 `/content` 时才写出，因此这组字段
 不包含首次转封装/写文件的等待时间；实际响应类型以 `/content` 的 `Content-Type` 为准。
 

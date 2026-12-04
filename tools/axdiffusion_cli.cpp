@@ -3,7 +3,7 @@
 //                   [--image REF]... [--lora-dir DIR] [--lora NAME[:SCALE]]... [--repeat N] [--steps N] [--refine N]
 //                   [--blocks N] [--dump-dir DIR] [--quiet]
 //   axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT
-//                   [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]
+//                   [--image first.png|reference.png]... [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]
 //                   [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]
 #include <algorithm>
 #include <cstdio>
@@ -25,7 +25,7 @@ static void usage() {
                  "                       [--repeat N] [--steps N] [--blocks N] [--dump-dir DIR] [--quiet]\n"
                  "                       [--refine 1|2]   (two-pass: half-size image, then N steps at --size)\n"
                  "       axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT\n"
-                 "                       [--image first.png|reference.png]... [--resolution 480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]\n"
+                 "                       [--image first.png|reference.png]... [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]\n"
                  "                       [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]\n"
                  "       common: [--device N]   (AXCL card index, default 0)\n");
 }
@@ -120,10 +120,12 @@ int main(int argc, char **argv) {
             return 2;
         }
         int short_edge = 0;
-        if (resolution == "480p") short_edge = 480;
+        if (resolution == "240p") short_edge = 240;
+        else if (resolution == "360p") short_edge = 360;
+        else if (resolution == "480p") short_edge = 480;
         else if (resolution == "768p") short_edge = 768;
         else {
-            std::fprintf(stderr, "error: --resolution must be 480p or 768p\n");
+            std::fprintf(stderr, "error: --resolution must be 240p, 360p, 480p or 768p\n");
             return 2;
         }
         const auto canvas = axd::vhost::video_canvas(short_edge, aw, ah);

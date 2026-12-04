@@ -99,6 +99,9 @@ int main() {
     }
     CHECK(valid_preset(864, 480, 3));
     CHECK(!valid_preset(480, 864, 3));
+    CHECK(valid_preset(640, 352, 5));
+    CHECK(valid_preset(416, 256, 3));
+    CHECK(!valid_preset(352, 640, 3));
     CHECK(valid_preset(768, 1344, 5));
     CHECK(valid_preset(768, 1344, 3));
     CHECK(valid_preset(1536, 672, 5));
@@ -120,6 +123,12 @@ int main() {
         const auto c480 = video_canvas(480, 16, 9);
         eq(c480[0], 864);
         eq(c480[1], 480);
+        const auto c360 = video_canvas(360, 16, 9);
+        eq(c360[0], 640);
+        eq(c360[1], 352);
+        const auto c240 = video_canvas(240, 16, 9);
+        eq(c240[0], 416);
+        eq(c240[1], 256);
         int w = 0, h = 0;
         CHECK(!parse_aspect_ratio("16x9", w, h));
         CHECK(!parse_aspect_ratio("0:9", w, h));
