@@ -11,6 +11,7 @@ namespace axd {
 // Built-in plugins. Each model directory adds one factory here.
 std::unique_ptr<ModelPlugin> create_minimax_h3_image(const std::string &dir, const ModelOptions &opt);
 std::unique_ptr<ModelPlugin> create_minimax_h3_video(const std::string &dir, const ModelOptions &opt);
+std::unique_ptr<ModelPlugin> create_qwen_image21(const std::string &dir, const ModelOptions &opt);
 
 namespace {
 using Factory = std::function<std::unique_ptr<ModelPlugin>(const std::string &, const ModelOptions &)>;
@@ -18,6 +19,7 @@ const std::vector<std::pair<std::string, Factory>> &registry() {
     static const std::vector<std::pair<std::string, Factory>> r = {
         {"minimax-h3-image", create_minimax_h3_image},
         {"minimax-h3-video", create_minimax_h3_video},
+        {"qwen_image21", create_qwen_image21},
     };
     return r;
 }

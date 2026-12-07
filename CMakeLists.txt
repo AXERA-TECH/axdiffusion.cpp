@@ -51,7 +51,7 @@ target_include_directories(axdcore PUBLIC
   src/runtime
   src/components/tokenizer src/components/text_qwen src/components/dit_h3 src/components/lora src/components/vae_image src/components/vision_qwen
   src/components/video_host src/components/vae_sol src/components/audio_bigvgan
-  src/models src/models/minimax_h3_image src/models/minimax_h3_video
+  src/models src/models/minimax_h3_image src/models/minimax_h3_video src/models/qwen_image21
   src/server ${CMAKE_BINARY_DIR}/gen
   third_party)
 if(AXD_BACKEND STREQUAL "native")
@@ -109,4 +109,18 @@ if(AXD_BUILD_TESTS)
     AXD_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data/video_host_ref.json"
     AXD_REF2VA_TEST_DATA="${CMAKE_SOURCE_DIR}/tests/data/ref2va")
   add_test(NAME host_math COMMAND axd_host_tests)
+
+  add_executable(qi21_host_tests
+    tests/test_qi21_host.cpp
+    src/runtime/common.cpp
+    src/runtime/image_io.cpp
+    src/runtime/random.cpp
+    src/components/tokenizer/tokenizer.cpp
+    src/models/qwen_image21/qi21_host.cpp
+    third_party/unicode.cpp
+    third_party/unicode-data.cpp)
+  target_include_directories(qi21_host_tests PRIVATE
+    src/runtime src/components/tokenizer src/models/qwen_image21 third_party)
+  target_link_libraries(qi21_host_tests PRIVATE pthread)
+  add_test(NAME qi21_host_math COMMAND qi21_host_tests)
 endif()

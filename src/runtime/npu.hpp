@@ -134,6 +134,8 @@ public:
     // the next launch can be bound while this one runs). Buffers must stay valid until stream.sync().
     void submit(Stream &stream, const Bindings &inputs, const Bindings &outputs = {});
     bool has_input(const std::string &name) const;
+    size_t input_size(const std::string &name) const;
+    size_t output_size(const std::string &name) const;
     std::vector<std::string> input_names() const;
     std::vector<std::string> output_names() const;
     std::string describe() const;

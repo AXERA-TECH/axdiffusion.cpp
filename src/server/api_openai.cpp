@@ -89,6 +89,7 @@ void register_openai(httplib::Server &srv, ServerContext &ctx) {
             base.prompt = field("prompt", "");
             if (base.prompt.empty()) return json_error(res, 400, "prompt is required");
             parse_size(field("size", "1024x1024"), base.width, base.height);
+            base.steps = std::stoi(field("steps", "0"));
             base.loras = loras_from_json(nlohmann::json::parse(field("loras", "[]")));
             int n = std::stoi(field("n", "1"));
             if (n < 1 || n > 4) return json_error(res, 400, "n must be 1..4");

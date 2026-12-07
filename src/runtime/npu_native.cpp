@@ -386,6 +386,18 @@ bool Model::has_input(const std::string &name) const {
     return false;
 }
 
+size_t Model::input_size(const std::string &name) const {
+    for (auto &i : inputs_)
+        if (i.name == name) return size_t(i.size);
+    fail(path_ + ": unknown input '" + name + "'");
+}
+
+size_t Model::output_size(const std::string &name) const {
+    for (auto &o : outputs_)
+        if (o.name == name) return size_t(o.size);
+    fail(path_ + ": unknown output '" + name + "'");
+}
+
 std::vector<std::string> Model::input_names() const {
     std::vector<std::string> v;
     for (auto &i : inputs_) v.push_back(i.name);
