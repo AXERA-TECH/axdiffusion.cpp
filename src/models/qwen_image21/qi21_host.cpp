@@ -3,7 +3,13 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <limits>
 
 #include "common.hpp"
@@ -24,21 +30,30 @@ inline float gelu_tanh_f32(float x) {
 
 // Fast BF16 matrix-matrix multiply: Y[M, N] = X_f32[M, K] @ W_bf16[N, K]^T (FP32 accumulate, optional BF16 round).
 void matmul_f32_bf16t(const float *X, int M, int K, const uint16_t *W_bf16, int N, float *Y, bool round_out) {
-    // Convert W rows on the fly in tiled chunks or per-row inside parallel_for over M*N blocks.
-    // When M is small (e.g. timesteps=41 or txt_in seq=43..1100), parallelizing over N or M gives great scaling.
+    if (M <= 0 || N <= 0 || K <= 0) return;
+    auto unpack_bf16_row = [](const uint16_t *src, float *dst, int len) {
+        int k = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; k + 8 <= len; k += 8) {
+            uint16x8_t v = vld1q_u16(src + k);
+            float32x4_t lo = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(v)), 16));
+            float32x4_t hi = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_high_u16(v), 16));
+            vst1q_f32(dst + k, lo);
+            vst1q_f32(dst + k + 4, hi);
+        }
+#endif
+        for (; k < len; ++k) dst[k] = bf16_to_f32(src[k]);
+    };
     if (M >= 64) {
-        // Pre-unpack W once into FP32? For [4096, 4096] = 64 MB, unpacking in blocks of 64 output rows uses 1 MB L2.
         constexpr int kBlockN = 64;
-        int n_blocks = (N + kBlockN - 1) / kBlockN;
+        const int n_blocks = (N + kBlockN - 1) / kBlockN;
         parallel_for(size_t(n_blocks), [&](size_t b0, size_t b1) {
             std::vector<float> wbuf(size_t(kBlockN) * K);
             for (size_t blk = b0; blk < b1; ++blk) {
-                int n0 = int(blk) * kBlockN;
-                int bn = std::min(kBlockN, N - n0);
+                const int n0 = int(blk) * kBlockN;
+                const int bn = std::min(kBlockN, N - n0);
                 for (int j = 0; j < bn; ++j) {
-                    const uint16_t *wr = W_bf16 + size_t(n0 + j) * K;
-                    float *wd = wbuf.data() + size_t(j) * K;
-                    for (int k = 0; k < K; ++k) wd[k] = bf16_to_f32(wr[k]);
+                    unpack_bf16_row(W_bf16 + size_t(n0 + j) * K, wbuf.data() + size_t(j) * K, K);
                 }
                 for (int m = 0; m < M; ++m) {
                     const float *xr = X + size_t(m) * K;
@@ -57,8 +72,7 @@ void matmul_f32_bf16t(const float *X, int M, int K, const uint16_t *W_bf16, int 
         parallel_for(size_t(N), [&](size_t n0, size_t n1) {
             std::vector<float> wrow(K);
             for (size_t j = n0; j < n1; ++j) {
-                const uint16_t *wr = W_bf16 + j * K;
-                for (int k = 0; k < K; ++k) wrow[k] = bf16_to_f32(wr[k]);
+                unpack_bf16_row(W_bf16 + j * K, wrow.data(), K);
                 for (int m = 0; m < M; ++m) {
                     const float *xr = X + size_t(m) * K;
                     float acc = 0.0f;
@@ -154,12 +168,18 @@ std::vector<double> cholesky_upper(std::vector<double> G, int n) {
 }
 
 void solve_upper(const std::vector<double> &R, int n, std::vector<double> &Y, int m) {
-    for (int c = 0; c < m; ++c) {
-        for (int i = n - 1; i >= 0; --i) {
-            double v = Y[size_t(i) * m + c];
-            for (int k = i + 1; k < n; ++k) v -= R[size_t(i) * n + k] * Y[size_t(k) * m + c];
-            Y[size_t(i) * m + c] = v / R[size_t(i) * n + i];
+    for (int i = n - 1; i >= 0; --i) {
+        double *yi = &Y[size_t(i) * m];
+        for (int k = i + 1; k < n; ++k) {
+            const double rik = R[size_t(i) * n + k];
+            if (rik == 0.0) continue;
+            const double *yk = &Y[size_t(k) * m];
+#pragma omp simd
+            for (int c = 0; c < m; ++c) yi[c] -= rik * yk[c];
         }
+        const double inv_rii = 1.0 / R[size_t(i) * n + i];
+#pragma omp simd
+        for (int c = 0; c < m; ++c) yi[c] *= inv_rii;
     }
 }
 
@@ -873,12 +893,23 @@ std::vector<float> image_to_vae_rgba(const Image &img) {
     }
     const size_t hw = size_t(img.width) * img.height;
     std::vector<float> out(4 * hw);
-    for (size_t p = 0; p < hw; ++p) {
-        out[0 * hw + p] = float(img.rgb[p * 3 + 0]) / 127.5f - 1.0f;
-        out[1 * hw + p] = float(img.rgb[p * 3 + 1]) / 127.5f - 1.0f;
-        out[2 * hw + p] = float(img.rgb[p * 3 + 2]) / 127.5f - 1.0f;
-        out[3 * hw + p] = 1.0f;  // opaque alpha
-    }
+    parallel_for(size_t(img.height), [&](size_t y0, size_t y1) {
+        float *r_ch = out.data();
+        float *g_ch = out.data() + hw;
+        float *b_ch = out.data() + 2 * hw;
+        float *a_ch = out.data() + 3 * hw;
+        for (size_t y = y0; y < y1; ++y) {
+            const size_t row_off = y * size_t(img.width);
+            const uint8_t *rgb = img.rgb.data() + row_off * 3;
+            for (size_t x = 0; x < size_t(img.width); ++x) {
+                const size_t p = row_off + x;
+                r_ch[p] = float(rgb[x * 3 + 0]) / 127.5f - 1.0f;
+                g_ch[p] = float(rgb[x * 3 + 1]) / 127.5f - 1.0f;
+                b_ch[p] = float(rgb[x * 3 + 2]) / 127.5f - 1.0f;
+                a_ch[p] = 1.0f;
+            }
+        }
+    });
     return out;
 }
 
@@ -889,13 +920,27 @@ Image vae_rgba_to_image(const std::vector<float> &rgba, int h, int w) {
     img.width = w;
     img.height = h;
     img.rgb.resize(hw * 3);
-    for (size_t p = 0; p < hw; ++p) {
-        for (int c = 0; c < 3; ++c) {
-            float v = std::max(-1.0f, std::min(1.0f, rgba[size_t(c) * hw + p]));
-            int q = int(std::nearbyint((v + 1.0f) * 127.5f));
-            img.rgb[p * 3 + c] = uint8_t(std::max(0, std::min(255, q)));
+    parallel_for(size_t(h), [&](size_t y0, size_t y1) {
+        const float *r_ch = rgba.data();
+        const float *g_ch = rgba.data() + hw;
+        const float *b_ch = rgba.data() + 2 * hw;
+        for (size_t y = y0; y < y1; ++y) {
+            const size_t row_off = y * size_t(w);
+            uint8_t *dst = img.rgb.data() + row_off * 3;
+            for (size_t x = 0; x < size_t(w); ++x) {
+                const size_t p = row_off + x;
+                const float vr = std::max(-1.0f, std::min(1.0f, r_ch[p]));
+                const float vg = std::max(-1.0f, std::min(1.0f, g_ch[p]));
+                const float vb = std::max(-1.0f, std::min(1.0f, b_ch[p]));
+                const int qr = int(std::nearbyint((vr + 1.0f) * 127.5f));
+                const int qg = int(std::nearbyint((vg + 1.0f) * 127.5f));
+                const int qb = int(std::nearbyint((vb + 1.0f) * 127.5f));
+                dst[x * 3 + 0] = uint8_t(std::max(0, std::min(255, qr)));
+                dst[x * 3 + 1] = uint8_t(std::max(0, std::min(255, qg)));
+                dst[x * 3 + 2] = uint8_t(std::max(0, std::min(255, qb)));
+            }
         }
-    }
+    });
     return img;
 }
 
@@ -931,24 +976,50 @@ std::vector<float> vae_assemble_center_crop(const std::vector<std::vector<float>
     for (int j = 0; j < nx - 1; ++j) x_hi[j] = (xs[j] + tile_w + xs[j + 1]) / 2;
     x_hi[nx - 1] = out_w;
 
-    std::vector<float> out(size_t(channels) * out_h * out_w, 0.0f);
-    for (int i = 0; i < ny; ++i) {
-        for (int j = 0; j < nx; ++j) {
-            const auto &tile = tiles[size_t(i) * nx + j];
-            int ly0 = y_lo[i] - ys[i];
-            int ly1 = y_hi[i] - ys[i];
-            int lx0 = x_lo[j] - xs[j];
-            int lx1 = x_hi[j] - xs[j];
-            int cw = lx1 - lx0;
-            for (int c = 0; c < channels; ++c) {
-                for (int y = ly0; y < ly1; ++y) {
-                    int dy = ys[i] + y;
-                    const float *sp = tile.data() + (size_t(c) * tile_h + y) * tile_w + lx0;
-                    float *dp = out.data() + (size_t(c) * out_h + dy) * out_w + x_lo[j];
-                    std::memcpy(dp, sp, size_t(cw) * sizeof(float));
+    std::vector<float> out(size_t(channels) * out_h * out_w);
+    auto copy_channel_range = [&](size_t c0, size_t c1) {
+        for (size_t c = c0; c < c1; ++c) {
+            for (int i = 0; i < ny; ++i) {
+                const int ly0 = y_lo[i] - ys[i];
+                const int ly1 = y_hi[i] - ys[i];
+                for (int j = 0; j < nx; ++j) {
+                    const auto &tile = tiles[size_t(i) * nx + j];
+                    const int lx0 = x_lo[j] - xs[j];
+                    const int cw = x_hi[j] - x_lo[j];
+                    for (int y = ly0; y < ly1; ++y) {
+                        const int dy = ys[i] + y;
+                        const float *sp = tile.data() + (c * tile_h + y) * tile_w + lx0;
+                        float *dp = out.data() + (c * out_h + dy) * out_w + x_lo[j];
+                        std::memcpy(dp, sp, size_t(cw) * sizeof(float));
+                    }
                 }
             }
         }
+    };
+    if (channels >= 16 && size_t(channels) * out_h * out_w >= 262144) {
+        parallel_for(size_t(channels), copy_channel_range);
+    } else if (ny * nx >= 4 && size_t(channels) * out_h * out_w >= 262144) {
+        parallel_for(size_t(ny * nx), [&](size_t t0, size_t t1) {
+            for (size_t tidx = t0; tidx < t1; ++tidx) {
+                const int i = int(tidx) / nx;
+                const int j = int(tidx) % nx;
+                const auto &tile = tiles[tidx];
+                const int ly0 = y_lo[i] - ys[i];
+                const int ly1 = y_hi[i] - ys[i];
+                const int lx0 = x_lo[j] - xs[j];
+                const int cw = x_hi[j] - x_lo[j];
+                for (int c = 0; c < channels; ++c) {
+                    for (int y = ly0; y < ly1; ++y) {
+                        const int dy = ys[i] + y;
+                        const float *sp = tile.data() + (size_t(c) * tile_h + y) * tile_w + lx0;
+                        float *dp = out.data() + (size_t(c) * out_h + dy) * out_w + x_lo[j];
+                        std::memcpy(dp, sp, size_t(cw) * sizeof(float));
+                    }
+                }
+            }
+        });
+    } else {
+        copy_channel_range(0, size_t(channels));
     }
     return out;
 }
@@ -992,19 +1063,52 @@ void permute_rows_interleaved_to_neox(const float *src, float *dst, int num_head
     }
 }
 
+
 double truncate_rank_svd(std::vector<float> &B, std::vector<float> &A, int out, int in, int n, int k) {
+    static std::atomic<int> prof_logged{0};
+    const bool do_prof = (std::getenv("AXD_PROF") != nullptr) && (prof_logged.fetch_add(1) == 0);
+    const double ts0 = do_prof ? now_s() : 0.0;
     std::vector<double> GB(size_t(n) * n, 0.0), GA(size_t(n) * n, 0.0);
+
     for (int o = 0; o < out; ++o) {
         const float *b = &B[size_t(o) * n];
-        for (int i = 0; i < n; ++i) {
-            if (b[i] == 0.0f) continue;
-            double bi = b[i];
-            for (int j = i; j < n; ++j) GB[size_t(i) * n + j] += bi * b[j];
+        int c0 = 0;
+        while (c0 < n && b[c0] == 0.0f) ++c0;
+        if (c0 == n) continue;
+        int c1 = n;
+        while (c1 > c0 && b[c1 - 1] == 0.0f) --c1;
+        for (int i = c0; i < c1; ++i) {
+            const float bv = b[i];
+            if (bv == 0.0f) continue;
+            const double bi = double(bv);
+            double *gb_row = &GB[size_t(i) * n];
+#pragma omp simd
+            for (int j = i; j < c1; ++j) gb_row[j] += bi * double(b[j]);
         }
     }
+
     for (int i = 0; i < n; ++i) {
-        for (int j = i; j < n; ++j) {
-            const float *ai = &A[size_t(i) * in];
+        const float *ai = &A[size_t(i) * in];
+        int j = i;
+        for (; j + 4 <= n; j += 4) {
+            const float *aj0 = &A[size_t(j + 0) * in];
+            const float *aj1 = &A[size_t(j + 1) * in];
+            const float *aj2 = &A[size_t(j + 2) * in];
+            const float *aj3 = &A[size_t(j + 3) * in];
+            double d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
+            for (int c = 0; c < in; ++c) {
+                const double av = double(ai[c]);
+                d0 += av * double(aj0[c]);
+                d1 += av * double(aj1[c]);
+                d2 += av * double(aj2[c]);
+                d3 += av * double(aj3[c]);
+            }
+            GA[size_t(i) * n + j + 0] = d0;
+            GA[size_t(i) * n + j + 1] = d1;
+            GA[size_t(i) * n + j + 2] = d2;
+            GA[size_t(i) * n + j + 3] = d3;
+        }
+        for (; j < n; ++j) {
             const float *aj = &A[size_t(j) * in];
             double d = 0.0;
             for (int c = 0; c < in; ++c) d += double(ai[c]) * double(aj[c]);
@@ -1017,51 +1121,71 @@ double truncate_rank_svd(std::vector<float> &B, std::vector<float> &A, int out, 
             GA[size_t(i) * n + j] = GA[size_t(j) * n + i];
         }
     }
+    const double ts_gram = do_prof ? now_s() : 0.0;
+
     auto Rb = cholesky_upper(GB, n);
     auto Ra = cholesky_upper(GA, n);
-    std::vector<double> C(size_t(n) * n, 0.0), V(size_t(n) * n, 0.0);
-    for (int i = 0; i < n; ++i) {
-        for (int j = 0; j < n; ++j) {
+
+    std::vector<double> Ct(size_t(n) * n, 0.0), Vt(size_t(n) * n, 0.0);
+    for (int j = 0; j < n; ++j) {
+        const double *ra_j = &Ra[size_t(j) * n];
+        double *ct_j = &Ct[size_t(j) * n];
+        for (int i = 0; i < n; ++i) {
+            const double *rb_i = &Rb[size_t(i) * n];
+            const int t0 = std::max(i, j);
             double d = 0.0;
-            for (int t = 0; t < n; ++t) d += Rb[size_t(i) * n + t] * Ra[size_t(j) * n + t];
-            C[size_t(i) * n + j] = d;
+            for (int t = t0; t < n; ++t) d += rb_i[t] * ra_j[t];
+            ct_j[i] = d;
         }
-        V[size_t(i) * n + i] = 1.0;
+        Vt[size_t(j) * n + j] = 1.0;
     }
+    const double ts_chol_c = do_prof ? now_s() : 0.0;
+
+    int sweeps_done = 0;
     for (int sweep = 0; sweep < 60; ++sweep) {
+        sweeps_done = sweep + 1;
         double off = 0.0;
         for (int p = 0; p < n - 1; ++p) {
+            double *cp_row = &Ct[size_t(p) * n];
+            double *vp_row = &Vt[size_t(p) * n];
             for (int q = p + 1; q < n; ++q) {
+                double *cq_row = &Ct[size_t(q) * n];
                 double a = 0.0, b = 0.0, g = 0.0;
                 for (int i = 0; i < n; ++i) {
-                    double cp = C[size_t(i) * n + p], cq = C[size_t(i) * n + q];
+                    const double cp = cp_row[i], cq = cq_row[i];
                     a += cp * cp;
                     b += cq * cq;
                     g += cp * cq;
                 }
-                if (g == 0.0 || std::fabs(g) <= 1e-15 * std::sqrt(a * b)) continue;
-                off = std::max(off, std::fabs(g) / std::sqrt(a * b));
-                double zeta = (b - a) / (2.0 * g);
-                double t = (zeta >= 0.0 ? 1.0 : -1.0) / (std::fabs(zeta) + std::sqrt(1.0 + zeta * zeta));
-                double c = 1.0 / std::sqrt(1.0 + t * t), s = c * t;
+                const double ab = std::sqrt(a * b);
+                if (g == 0.0 || std::fabs(g) <= 1e-15 * ab) continue;
+                off = std::max(off, std::fabs(g) / ab);
+                const double zeta = (b - a) / (2.0 * g);
+                const double t = (zeta >= 0.0 ? 1.0 : -1.0) / (std::fabs(zeta) + std::sqrt(1.0 + zeta * zeta));
+                const double c = 1.0 / std::sqrt(1.0 + t * t), s = c * t;
+                double *vq_row = &Vt[size_t(q) * n];
+#pragma omp simd
                 for (int i = 0; i < n; ++i) {
-                    double cp = C[size_t(i) * n + p], cq = C[size_t(i) * n + q];
-                    C[size_t(i) * n + p] = c * cp - s * cq;
-                    C[size_t(i) * n + q] = s * cp + c * cq;
-                    double vp = V[size_t(i) * n + p], vq = V[size_t(i) * n + q];
-                    V[size_t(i) * n + p] = c * vp - s * vq;
-                    V[size_t(i) * n + q] = s * vp + c * vq;
+                    const double cp = cp_row[i], cq = cq_row[i];
+                    cp_row[i] = c * cp - s * cq;
+                    cq_row[i] = s * cp + c * cq;
+                    const double vp = vp_row[i], vq = vq_row[i];
+                    vp_row[i] = c * vp - s * vq;
+                    vq_row[i] = s * vp + c * vq;
                 }
             }
         }
         if (off < 1e-12) break;
     }
+    const double ts_jacobi = do_prof ? now_s() : 0.0;
+
     std::vector<double> sig(n);
     std::vector<int> order(n);
     double total = 0.0, kept = 0.0;
     for (int j = 0; j < n; ++j) {
+        const double *ct_j = &Ct[size_t(j) * n];
         double s2 = 0.0;
-        for (int i = 0; i < n; ++i) s2 += C[size_t(i) * n + j] * C[size_t(i) * n + j];
+        for (int i = 0; i < n; ++i) s2 += ct_j[i] * ct_j[i];
         sig[j] = s2;
         total += s2;
         order[j] = j;
@@ -1069,40 +1193,57 @@ double truncate_rank_svd(std::vector<float> &B, std::vector<float> &A, int out, 
     std::sort(order.begin(), order.end(), [&](int x, int y) { return sig[x] > sig[y]; });
     for (int j = 0; j < k; ++j) kept += sig[order[j]];
 
-    // Balanced sqrt(S) factorization: B' = B * (Rb^{-1} * U_k * sqrt(S_k)), A' = (sqrt(S_k) * V_k^T * Ra^{-T}) * A
     std::vector<double> TB(size_t(n) * k, 0.0), TA(size_t(n) * k, 0.0);
     for (int j = 0; j < k; ++j) {
-        int col = order[j];
-        double s = std::sqrt(std::max(sig[col], 0.0));
-        double sqrt_s = std::sqrt(s);
-        double inv_sqrt_s = s > 1e-30 ? (1.0 / sqrt_s) : 0.0;
+        const int col = order[j];
+        const double s = std::sqrt(std::max(sig[col], 0.0));
+        const double sqrt_s = std::sqrt(s);
+        const double inv_sqrt_s = s > 1e-30 ? (1.0 / sqrt_s) : 0.0;
+        const double *ct_c = &Ct[size_t(col) * n];
+        const double *vt_c = &Vt[size_t(col) * n];
         for (int i = 0; i < n; ++i) {
-            TB[size_t(i) * k + j] = C[size_t(i) * n + col] * inv_sqrt_s;  // U[:,col] * sqrt(s)
-            TA[size_t(i) * k + j] = V[size_t(i) * n + col] * sqrt_s;      // V[:,col] * sqrt(s)
+            TB[size_t(i) * k + j] = ct_c[i] * inv_sqrt_s;
+            TA[size_t(i) * k + j] = vt_c[i] * sqrt_s;
         }
     }
     solve_upper(Rb, n, TB, k);
     solve_upper(Ra, n, TA, k);
+    const double ts_solve = do_prof ? now_s() : 0.0;
 
     std::vector<float> Bn(size_t(out) * k, 0.0f);
+    std::vector<double> acc(k);
     for (int o = 0; o < out; ++o) {
         const float *br = &B[size_t(o) * n];
-        float *bd = &Bn[size_t(o) * k];
-        for (int j = 0; j < k; ++j) {
-            double d = 0.0;
-            for (int i = 0; i < n; ++i) d += double(br[i]) * TB[size_t(i) * k + j];
-            bd[j] = float(d);
+        std::fill(acc.begin(), acc.end(), 0.0);
+        for (int i = 0; i < n; ++i) {
+            const float bv = br[i];
+            if (bv == 0.0f) continue;
+            const double bi = double(bv);
+            const double *tb = &TB[size_t(i) * k];
+#pragma omp simd
+            for (int j = 0; j < k; ++j) acc[j] += bi * tb[j];
         }
+        float *bd = &Bn[size_t(o) * k];
+        for (int j = 0; j < k; ++j) bd[j] = float(acc[j]);
     }
+    const double ts_bn = do_prof ? now_s() : 0.0;
+
     std::vector<float> An(size_t(k) * in, 0.0f);
     for (int j = 0; j < k; ++j) {
         float *ad = &An[size_t(j) * in];
         for (int i = 0; i < n; ++i) {
-            double w = TA[size_t(i) * k + j];
+            const double w = TA[size_t(i) * k + j];
             if (w == 0.0) continue;
             const float *ar = &A[size_t(i) * in];
+#pragma omp simd
             for (int c = 0; c < in; ++c) ad[c] += float(w * double(ar[c]));
         }
+    }
+    if (do_prof) {
+        const double ts_an = now_s();
+        std::fprintf(stderr, "[prof][svd0] out=%d in=%d n=%d k=%d total=%.3fs gram=%.3fs chol_c=%.3fs jacobi(%d)=%.3fs solve=%.3fs Bn=%.3fs An=%.3fs\n",
+                     out, in, n, k, ts_an - ts0, ts_gram - ts0, ts_chol_c - ts_gram, sweeps_done, ts_jacobi - ts_chol_c,
+                     ts_solve - ts_jacobi, ts_bn - ts_solve, ts_an - ts_bn);
     }
     B = std::move(Bn);
     A = std::move(An);

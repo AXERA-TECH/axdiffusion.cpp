@@ -116,6 +116,8 @@ private:
     std::unique_ptr<TargetSlot> active_target_;
     std::unique_ptr<AuxSlot> active_aux_;
 
+    std::map<std::pair<int, int>, DitModulations> mod_cache_;
+
     int kv_s_prefix_ = 0;
     size_t kv_bytes_ = 0;
     std::vector<DeviceBuffer> k_pfx_, v_pfx_;

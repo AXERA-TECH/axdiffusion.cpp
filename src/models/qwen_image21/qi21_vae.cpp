@@ -15,15 +15,62 @@ namespace qi21 {
 namespace {
 
 // Extract [C, th, tw] tile from [C, H, W] NCHW FP32 buffer at (y0, x0).
+void crop_nchw_tile_ptr(const float *src, int c_cnt, int h, int w, int y0, int x0, int th, int tw,
+                        std::vector<float> &dst) {
+    dst.resize(size_t(c_cnt) * th * tw);
+    auto copy_c = [&](size_t c0, size_t c1) {
+        for (size_t c = c0; c < c1; ++c) {
+            const float *sc = src + c * h * w;
+            float *dc = dst.data() + c * th * tw;
+            for (int dy = 0; dy < th; ++dy) {
+                std::memcpy(dc + size_t(dy) * tw, sc + size_t(y0 + dy) * w + x0, size_t(tw) * sizeof(float));
+            }
+        }
+    };
+    if (c_cnt >= 16 && size_t(c_cnt) * th * tw >= 262144) {
+        parallel_for(size_t(c_cnt), copy_c);
+    } else {
+        copy_c(0, size_t(c_cnt));
+    }
+}
+
 void crop_nchw_tile(const std::vector<float> &src, int c_cnt, int h, int w, int y0, int x0, int th, int tw,
                     std::vector<float> &dst) {
-    dst.resize(size_t(c_cnt) * th * tw);
-    for (int c = 0; c < c_cnt; ++c) {
-        const float *sc = src.data() + size_t(c) * h * w;
-        float *dc = dst.data() + size_t(c) * th * tw;
-        for (int dy = 0; dy < th; ++dy) {
-            std::memcpy(dc + size_t(dy) * tw, sc + size_t(y0 + dy) * w + x0, size_t(tw) * sizeof(float));
+    crop_nchw_tile_ptr(src.data(), c_cnt, h, w, y0, x0, th, tw, dst);
+}
+
+void tile_crop_bounds(const std::vector<int> &starts, int full_size, int tile_size,
+                      std::vector<int> &lo, std::vector<int> &hi) {
+    const int n = int(starts.size());
+    lo.resize(n);
+    hi.resize(n);
+    lo[0] = 0;
+    for (int i = 1; i < n; ++i) lo[i] = (starts[i - 1] + tile_size + starts[i]) / 2;
+    for (int i = 0; i < n - 1; ++i) hi[i] = (starts[i] + tile_size + starts[i + 1]) / 2;
+    hi[n - 1] = full_size;
+}
+
+void scatter_tile_center_crop(const float *tile, int channels, int tile_h, int tile_w,
+                              int ys_i, int xs_j, int y_lo, int y_hi, int x_lo, int x_hi,
+                              float *out, int out_h, int out_w) {
+    const int ly0 = y_lo - ys_i;
+    const int ly1 = y_hi - ys_i;
+    const int lx0 = x_lo - xs_j;
+    const int cw = x_hi - x_lo;
+    auto copy_c = [&](size_t c0, size_t c1) {
+        for (size_t c = c0; c < c1; ++c) {
+            for (int y = ly0; y < ly1; ++y) {
+                const int dy = ys_i + y;
+                const float *sp = tile + (c * tile_h + y) * tile_w + lx0;
+                float *dp = out + (c * out_h + dy) * out_w + x_lo;
+                std::memcpy(dp, sp, size_t(cw) * sizeof(float));
+            }
         }
+    };
+    if (channels >= 16 && size_t(channels) * size_t(ly1 - ly0) * size_t(cw) >= 262144) {
+        parallel_for(size_t(channels), copy_c);
+    } else {
+        copy_c(0, size_t(channels));
     }
 }
 
@@ -214,12 +261,14 @@ std::vector<float> Qi21Vae::run_mid_attn(MidAttnSlot &slot, const std::vector<fl
     const int ntok = lh * lw;
     const int seq = slot.bucket;
     std::vector<uint16_t> x_bf16(size_t(seq) * dim, 0);
-    for (int c = 0; c < dim; ++c) {
-        const float *src_c = x_nchw.data() + size_t(c) * ntok;
-        for (int t = 0; t < ntok; ++t) {
-            x_bf16[size_t(t) * dim + c] = f32_to_bf16(src_c[t]);
+    parallel_for(size_t(ntok), [&](size_t t0, size_t t1) {
+        for (size_t t = t0; t < t1; ++t) {
+            uint16_t *dst_t = x_bf16.data() + t * dim;
+            for (int c = 0; c < dim; ++c) {
+                dst_t[c] = f32_to_bf16(x_nchw[size_t(c) * ntok + t]);
+            }
         }
-    }
+    });
     slot.x_buf.buf().upload(x_bf16.data(), x_bf16.size() * 2);
     int32_t vlen = ntok;
     slot.vlen_buf.buf().upload(&vlen, sizeof(int32_t));
@@ -241,16 +290,19 @@ std::vector<float> Qi21Vae::run_mid_attn(MidAttnSlot &slot, const std::vector<fl
     slot.out_buf.buf().download(out_bf16.data(), out_bf16.size() * 2);
 
     std::vector<float> out_nchw(size_t(dim) * ntok);
-    for (int c = 0; c < dim; ++c) {
-        float *dst_c = out_nchw.data() + size_t(c) * ntok;
-        for (int t = 0; t < ntok; ++t) {
-            dst_c[t] = bf16_to_f32(out_bf16[size_t(t) * dim + c]);
+    parallel_for(size_t(dim), [&](size_t c0, size_t c1) {
+        for (size_t c = c0; c < c1; ++c) {
+            float *dst_c = out_nchw.data() + c * ntok;
+            for (int t = 0; t < ntok; ++t) {
+                dst_c[t] = bf16_to_f32(out_bf16[size_t(t) * dim + c]);
+            }
         }
-    }
+    });
     return out_nchw;
 }
 
 Image Qi21Vae::decode(const std::vector<float> &latents_nchw, int lat_h, int lat_w, double &elapsed_s) {
+    const bool prof = std::getenv("AXD_PROF") != nullptr;
     const double t0 = now_s();
     if (lat_h < 24 || lat_w < 24 || latents_nchw.size() != size_t(kLatentChannels) * lat_h * lat_w) {
         fail("Qi21Vae::decode: invalid latent shape (" + std::to_string(lat_h) + "x" + std::to_string(lat_w) + ")");
@@ -297,6 +349,7 @@ Image Qi21Vae::decode(const std::vector<float> &latents_nchw, int lat_h, int lat
     auto h_att = run_mid_attn(get_dec_mid(bkt), h_pre, 1152, lat_h, lat_w, "dec");
     h_pre.clear();
 
+    const double tv_s0mid = now_s();
     // 3. dec_s0_post_lat24 -> [1152, lat_h, lat_w]
     std::vector<std::vector<float>> t_post;
     t_post.reserve(ys0.size() * xs0.size());
@@ -312,6 +365,7 @@ Image Qi21Vae::decode(const std::vector<float> &latents_nchw, int lat_h, int lat
     t_post.clear();
     h_att.clear();
 
+    const double tv_s0post = now_s();
     // 4. dec_s12_lat24 -> dec_s3_lat24 (ZERO-COPY via dec_h2_dev_) -> [c_h3, lat_h*8, lat_w*8]
     const std::string s12_in = dec_s12_->input_names()[0];
     const std::string s12_out = dec_s12_->output_names()[0];
@@ -320,27 +374,30 @@ Image Qi21Vae::decode(const std::vector<float> &latents_nchw, int lat_h, int lat
     const size_t s3_out_bytes = dec_s3_->output_size(s3_out);
     const int c_h3 = int(s3_out_bytes / (sizeof(float) * 192 * 192));
 
-    std::vector<std::vector<float>> t_h3;
-    t_h3.reserve(yst.size() * xst.size());
-    for (int y : yst) {
-        for (int x : xst) {
-            crop_nchw_tile(h0, 1152, lat_h, lat_w, y, x, 24, 24, tile_in);
+    std::vector<int> yst8(yst.size()), xst8(xst.size()), yst8_lo, yst8_hi, xst8_lo, xst8_hi;
+    for (size_t i = 0; i < yst.size(); ++i) yst8[i] = yst[i] * 8;
+    for (size_t i = 0; i < xst.size(); ++i) xst8[i] = xst[i] * 8;
+    tile_crop_bounds(yst8, lat_h * 8, 192, yst8_lo, yst8_hi);
+    tile_crop_bounds(xst8, lat_w * 8, 192, xst8_lo, xst8_hi);
+
+    std::unique_ptr<float[]> h3_full(new float[size_t(c_h3) * (lat_h * 8) * (lat_w * 8)]);
+    std::unique_ptr<float[]> s3_tile(new float[s3_out_bytes / sizeof(float)]);
+    for (size_t yi = 0; yi < yst.size(); ++yi) {
+        for (size_t xi = 0; xi < xst.size(); ++xi) {
+            crop_nchw_tile(h0, 1152, lat_h, lat_w, yst[yi], xst[xi], 24, 24, tile_in);
             dec_s12_in_.buf().upload(tile_in.data(), tile_in.size() * sizeof(float));
             dec_s12_->run({{s12_in, dec_s12_in_.buf()}}, {{s12_out, dec_h2_dev_.buf()}});
             dec_s3_->run({{s3_in, dec_h2_dev_.buf()}}, {{s3_out, dec_s3_out_.buf()}});
-            std::vector<float> tout(s3_out_bytes / sizeof(float));
-            dec_s3_out_.buf().download(tout.data(), s3_out_bytes);
-            t_h3.push_back(std::move(tout));
+            dec_s3_out_.buf().download(s3_tile.get(), s3_out_bytes);
+            scatter_tile_center_crop(s3_tile.get(), c_h3, 192, 192, yst8[yi], xst8[xi],
+                                     yst8_lo[yi], yst8_hi[yi], xst8_lo[xi], xst8_hi[xi],
+                                     h3_full.get(), lat_h * 8, lat_w * 8);
         }
     }
-    std::vector<int> yst8(yst.size()), xst8(xst.size());
-    for (size_t i = 0; i < yst.size(); ++i) yst8[i] = yst[i] * 8;
-    for (size_t i = 0; i < xst.size(); ++i) xst8[i] = xst[i] * 8;
-    auto h3_full = vae_assemble_center_crop(t_h3, int(yst.size()), int(xst.size()), yst8, xst8, c_h3, lat_h * 8,
-                                            lat_w * 8, 192, 192);
-    t_h3.clear();
+    s3_tile.reset();
     h0.clear();
 
+    const double tv_s123 = now_s();
     // 5. dec_s4a -> dec_s4b -> dec_s5 (ZERO-COPY via dec_h3_tile_dev_, dec_h4a_dev_, dec_h4b_dev_) -> [4, out_h, out_w]
     const std::string s4a_in = dec_s4a_->input_names()[0];
     const std::string s4a_out = dec_s4a_->output_names()[0];
@@ -350,31 +407,39 @@ Image Qi21Vae::decode(const std::vector<float> &latents_nchw, int lat_h, int lat
     const std::string s5_out = dec_s5_->output_names()[0];
     const size_t s5_out_bytes = dec_s5_->output_size(s5_out);
 
-    std::vector<std::vector<float>> t_out;
-    t_out.reserve(ys16.size() * xs16.size());
-    for (int y : ys16) {
-        for (int x : xs16) {
-            crop_nchw_tile(h3_full, c_h3, lat_h * 8, lat_w * 8, y * 8, x * 8, 128, 128, tile_in);
+    std::vector<int> ys16_px(ys16.size()), xs16_px(xs16.size()), ys16_lo, ys16_hi, xs16_lo, xs16_hi;
+    for (size_t i = 0; i < ys16.size(); ++i) ys16_px[i] = ys16[i] * 16;
+    for (size_t i = 0; i < xs16.size(); ++i) xs16_px[i] = xs16[i] * 16;
+    tile_crop_bounds(ys16_px, out_h, 256, ys16_lo, ys16_hi);
+    tile_crop_bounds(xs16_px, out_w, 256, xs16_lo, xs16_hi);
+
+    std::vector<float> y_rgba(size_t(4) * out_h * out_w);
+    std::unique_ptr<float[]> s5_tile(new float[s5_out_bytes / sizeof(float)]);
+    for (size_t yi = 0; yi < ys16.size(); ++yi) {
+        for (size_t xi = 0; xi < xs16.size(); ++xi) {
+            crop_nchw_tile_ptr(h3_full.get(), c_h3, lat_h * 8, lat_w * 8, ys16[yi] * 8, xs16[xi] * 8, 128, 128, tile_in);
             dec_h3_tile_dev_.buf().upload(tile_in.data(), tile_in.size() * sizeof(float));
             dec_s4a_->run({{s4a_in, dec_h3_tile_dev_.buf()}}, {{s4a_out, dec_h4a_dev_.buf()}});
             dec_s4b_->run({{s4b_ins[0], dec_h4a_dev_.buf()}, {s4b_ins[1], dec_h3_tile_dev_.buf()}},
                           {{s4b_out, dec_h4b_dev_.buf()}});
             dec_s5_->run({{s5_in, dec_h4b_dev_.buf()}}, {{s5_out, dec_s5_out_.buf()}});
-            std::vector<float> tout(s5_out_bytes / sizeof(float));
-            dec_s5_out_.buf().download(tout.data(), s5_out_bytes);
-            for (float &v : tout) v = std::max(-1.0f, std::min(1.0f, v));
-            t_out.push_back(std::move(tout));
+            dec_s5_out_.buf().download(s5_tile.get(), s5_out_bytes);
+            scatter_tile_center_crop(s5_tile.get(), 4, 256, 256, ys16_px[yi], xs16_px[xi],
+                                     ys16_lo[yi], ys16_hi[yi], xs16_lo[xi], xs16_hi[xi],
+                                     y_rgba.data(), out_h, out_w);
         }
     }
-    h3_full.clear();
-
-    std::vector<int> ys16_px(ys16.size()), xs16_px(xs16.size());
-    for (size_t i = 0; i < ys16.size(); ++i) ys16_px[i] = ys16[i] * 16;
-    for (size_t i = 0; i < xs16.size(); ++i) xs16_px[i] = xs16[i] * 16;
-    auto y_rgba = vae_assemble_center_crop(t_out, int(ys16.size()), int(xs16.size()), ys16_px, xs16_px, 4, out_h, out_w,
-                                           256, 256);
+    const double tv_s45_loop = now_s();
+    s5_tile.reset();
+    h3_full.reset();
+    const double tv_assem = now_s();
     Image img = vae_rgba_to_image(y_rgba, out_h, out_w);
     elapsed_s = now_s() - t0;
+    if (prof) {
+        std::fprintf(stderr, "[prof][vae_dec] total=%.3fs s0pre+mid=%.3fs s0post=%.3fs s123=%.3fs s45_tiles=%.3fs assem=%.3fs rgba2img=%.3fs\n",
+                     elapsed_s, tv_s0mid - t0, tv_s0post - tv_s0mid, tv_s123 - tv_s0post,
+                     tv_s45_loop - tv_s123, tv_assem - tv_s45_loop, now_s() - tv_assem);
+    }
     return img;
 }
 
