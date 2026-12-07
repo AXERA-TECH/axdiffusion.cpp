@@ -97,6 +97,19 @@ int main() {
         eq(g.video_rows, e.at("video_rows").get<int>());
         eq(g.audio_rows, e.at("audio_rows").get<int>());
     }
+    {  // H3-Image edit: a 1448x1086 reference keeps its size -> odd latent 67x90, cropped to whole patches
+        auto s = axd::edit::vae_size(1448, 1086);
+        CHECK(s[0] == 1448 && s[1] == 1086);
+        int h = 1086 / 16, w = 1448 / 16;
+        CHECK(h == 67 && w == 90);
+        std::vector<float> lat(size_t(24) * h * w);
+        for (size_t i = 0; i < lat.size(); ++i) lat[i] = float(i);
+        auto c = axd::edit::crop_to_patches(lat, 24, h, w);
+        CHECK(h == 66 && w == 90 && c.size() == size_t(24) * 66 * 90);
+        CHECK(c[(size_t(5) * 66 + 65) * 90 + 89] == lat[(size_t(5) * 67 + 65) * 90 + 89]);
+        int h2 = 64, w2 = 64;
+        CHECK(axd::edit::crop_to_patches(lat, 24, h2, w2).size() == lat.size() && h2 == 64);
+    }
     CHECK(valid_preset(864, 480, 3));
     CHECK(!valid_preset(480, 864, 3));
     CHECK(valid_preset(640, 352, 5));
