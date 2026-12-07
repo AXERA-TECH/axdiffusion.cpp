@@ -383,7 +383,11 @@ public:
             int lh = 0, lw = 0;
             auto moments = encode_moments(vimg, lh, lw);
             auto eps = gen.randn(size_t(kLatentChannels) * lh * lw);
-            ref_latents[k] = edit::posterior_latent(moments, eps, lh, lw, latents_mean_.data(), latents_std_.data());
+            // A reference keeps its own size (short edge 1024..2048 is not resized), so its latent can be odd:
+            // the official pipeline samples the full latent, then crops it to whole patches.
+            ref_latents[k] = edit::crop_to_patches(
+                edit::posterior_latent(moments, eps, lh, lw, latents_mean_.data(), latents_std_.data()),
+                kLatentChannels, lh, lw);
             ref_grids[k] = {lh, lw};
             dump(req.dump_dir, "reference_latent_" + std::to_string(k) + ".f32", ref_latents[k]);
         }

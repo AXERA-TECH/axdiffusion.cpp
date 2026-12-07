@@ -252,6 +252,19 @@ std::vector<float> posterior_latent(const std::vector<float> &moments, const std
     return out;
 }
 
+std::vector<float> crop_to_patches(const std::vector<float> &latent, int channels, int &h, int &w) {
+    const int ch = h / 2 * 2, cw = w / 2 * 2;
+    if (ch == h && cw == w) return latent;
+    if (ch <= 0 || cw <= 0) fail("reference latent is smaller than one DiT patch");
+    std::vector<float> out(size_t(channels) * ch * cw);
+    for (int c = 0; c < channels; ++c)
+        for (int y = 0; y < ch; ++y)
+            std::copy_n(&latent[(size_t(c) * h + y) * w], cw, &out[(size_t(c) * ch + y) * cw]);
+    h = ch;
+    w = cw;
+    return out;
+}
+
 std::vector<float> vit_pixel_values(const Image &img, std::array<int, 3> &grid) {
     if (img.width % 32 || img.height % 32) fail("ViT input must be a multiple of 32 pixels");
     const int gh = img.height / kVitPatch, gw = img.width / kVitPatch, m = kVitMerge, P = kVitPatch;

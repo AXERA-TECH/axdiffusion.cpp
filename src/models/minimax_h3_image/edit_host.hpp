@@ -44,6 +44,10 @@ std::vector<float> stitch_tiles(const std::vector<std::vector<float>> &tiles, in
 std::vector<float> posterior_latent(const std::vector<float> &moments, const std::vector<float> &eps, int h, int w,
                                     const float *latent_mean, const float *latent_std);
 
+// Crop a [channels,h,w] latent at the top left to whole 2x2 DiT patches (official: after the posterior sample).
+// h and w are updated to the cropped size.
+std::vector<float> crop_to_patches(const std::vector<float> &latent, int channels, int &h, int &w);
+
 // Qwen3-VL pixel packing: [grid_h*grid_w, 1536] float and grid (1, grid_h, grid_w) in 16-px patch units.
 std::vector<float> vit_pixel_values(const Image &img, std::array<int, 3> &grid_thw);
 

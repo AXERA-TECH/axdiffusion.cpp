@@ -535,6 +535,8 @@ std::unique_ptr<DitWeights> load_dit_weights(const ModelDir &dir) {
 
 // [24,H,W] -> rows [(H/2)*(W/2), 96]; column = c*4 + ph*2 + pw
 std::vector<float> patchify(const std::vector<float> &noise, int h, int w) {
+    if (h % 2 || w % 2 || noise.size() != size_t(kLatentChannels) * h * w)
+        fail("patchify needs an even latent grid matching the data (" + std::to_string(h) + "x" + std::to_string(w) + ")");
     std::vector<float> rows(noise.size());
     const int h2 = h / 2, w2 = w / 2;
     for (int c = 0; c < kLatentChannels; ++c)
@@ -548,6 +550,8 @@ std::vector<float> patchify(const std::vector<float> &noise, int h, int w) {
 }
 
 std::vector<float> unpatchify(const std::vector<float> &rows, int h, int w) {
+    if (h % 2 || w % 2 || rows.size() != size_t(kLatentChannels) * h * w)
+        fail("unpatchify needs an even latent grid matching the data (" + std::to_string(h) + "x" + std::to_string(w) + ")");
     std::vector<float> out(rows.size());
     const int w2 = w / 2;
     for (int c = 0; c < kLatentChannels; ++c)
