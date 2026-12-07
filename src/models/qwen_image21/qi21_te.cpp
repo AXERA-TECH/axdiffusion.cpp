@@ -282,17 +282,24 @@ Qi21TextEncoder::Qi21TextEncoder(const ModelDir &dir) {
     embed_tokens_ = reinterpret_cast<const uint16_t *>(ev.data);
     vocab_size_ = int(ev.shape[0]);
 
-    prefix3_st_ = std::make_unique<SafeTensors>(dir.file("text_encoder/prefix3.safetensors"));
-    prefix3_st_->read_all();
-    const auto &p3 = prefix3_st_->get("prefix3");
-    if (p3.dtype != "BF16" || p3.shape.size() != 2 || p3.shape[0] != 3 || p3.shape[1] != kTextHidden) {
-        fail("text_encoder/prefix3.safetensors: expected [3, 4096] BF16");
+    if (dir.exists("text_encoder/prefix3.safetensors")) {
+        prefix3_st_ = std::make_unique<SafeTensors>(dir.file("text_encoder/prefix3.safetensors"));
+        prefix3_st_->read_all();
+        const auto &p3 = prefix3_st_->get("prefix3");
+        if (p3.dtype != "BF16" || p3.shape.size() != 2 || p3.shape[0] != 3 || p3.shape[1] != kTextHidden) {
+            fail("text_encoder/prefix3.safetensors: expected [3, 4096] BF16");
+        }
+        prefix3_.resize(size_t(3) * kTextHidden);
+        std::memcpy(prefix3_.data(), p3.data, prefix3_.size() * 2);
     }
-    prefix3_.resize(size_t(3) * kTextHidden);
-    std::memcpy(prefix3_.data(), p3.data, prefix3_.size() * 2);
 
     k_pre_ = std::make_unique<Model>(dir.axmodel("text-prefill"));
-    weights_ = std::make_unique<TensorBank>("qi21-llm-weights");
+
+    // Cap each TensorBank shard at 2 GiB so FP8 36-layer banks (~6.47 GiB total) stay well
+    // below AXCL's 4 GiB single-allocation limit and parallelize cleanly across threads.
+    constexpr size_t kMaxWeightBankBytes = size_t(2) << 30;
+    std::vector<std::vector<std::string>> shard_names;
+    size_t total_weight_bytes = 0;
 
     std::vector<int> fds;
     auto close_all = [&]() {
@@ -313,16 +320,38 @@ Qi21TextEncoder::Qi21TextEncoder(const ModelDir &dir) {
                     fail("LLM weight " + p + " size " + std::to_string(fsz) + " != expected " +
                          std::to_string(expected));
                 }
-                weights_->add_file(name, fd, 0, fsz);
+                if (weight_banks_.empty() ||
+                    (weight_banks_.back()->bytes() > 0 &&
+                     weight_banks_.back()->bytes() + fsz + 256 > kMaxWeightBankBytes)) {
+                    const size_t idx = weight_banks_.size();
+                    weight_banks_.push_back(
+                        std::make_unique<TensorBank>("qi21-llm-weights-" + std::to_string(idx)));
+                    shard_names.emplace_back();
+                }
+                weight_banks_.back()->add_file(name, fd, 0, fsz);
+                shard_names.back().push_back(name);
                 weight_names_.push_back(name);
+                total_weight_bytes += fsz;
             }
         }
-        materialize_parallel({weights_.get()}, 6);
+        std::vector<TensorBank *> bank_ptrs;
+        bank_ptrs.reserve(weight_banks_.size());
+        for (auto &bank : weight_banks_) bank_ptrs.push_back(bank.get());
+        materialize_parallel(bank_ptrs, 6);
+        for (size_t i = 0; i < weight_banks_.size(); ++i) {
+            for (const auto &wname : shard_names[i]) {
+                weight_bufs_[wname] = weight_banks_[i]->get(wname);
+            }
+        }
     } catch (...) {
         close_all();
         throw;
     }
     close_all();
+    AXD_LOG("qi21_te: loaded %zu LLM weight tensors in %zu bank shards (%.2f GiB, prefix3=%s)",
+            weight_names_.size(), weight_banks_.size(),
+            double(total_weight_bytes) / double(size_t(1) << 30),
+            prefix3_.empty() ? "off" : "on");
 
     x_buf_ = DeviceBuffer(k_pre_->input_size("x"), "qi21-llm-x");
     pos_buf_ = DeviceBuffer(k_pre_->input_size("position_ids"), "qi21-llm-pos");
@@ -358,7 +387,8 @@ Qi21TextEncoder::Qi21TextEncoder(const ModelDir &dir) {
 
 Qi21TextEncoder::~Qi21TextEncoder() {
     k_pre_.reset();
-    weights_.reset();
+    weight_bufs_.clear();
+    weight_banks_.clear();
 }
 
 std::vector<uint16_t> Qi21TextEncoder::encode(const std::vector<int32_t> &ids,
@@ -417,7 +447,7 @@ std::vector<uint16_t> Qi21TextEncoder::encode(const std::vector<int32_t> &ids,
     }
 
     Bindings ins;
-    for (const auto &wname : weight_names_) ins[wname] = weights_->get(wname);
+    for (const auto &wname : weight_names_) ins[wname] = weight_bufs_.at(wname);
     ins["g0_b0_kv"] = kv_.buf();
     ins["x"] = x_buf_.buf();
     ins["position_ids"] = pos_buf_.buf();
@@ -487,8 +517,10 @@ std::vector<uint16_t> Qi21TextEncoder::encode(const std::vector<int32_t> &ids,
     const int kept_len = seq_len - kDropIdx;
     std::vector<uint16_t> kept(size_t(kept_len) * kTextHidden);
     std::memcpy(kept.data(), hidden_all.data() + size_t(kDropIdx) * kTextHidden, size_t(kept_len) * row_bytes);
-    const int fix_rows = std::min(3, kept_len);
-    std::memcpy(kept.data(), prefix3_.data(), size_t(fix_rows) * row_bytes);
+    if (!prefix3_.empty()) {
+        const int fix_rows = std::min(3, kept_len);
+        std::memcpy(kept.data(), prefix3_.data(), size_t(fix_rows) * row_bytes);
+    }
     return kept;
 }
 

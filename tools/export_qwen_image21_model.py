@@ -181,6 +181,7 @@ def export_te_and_vit(
     ref_dir: Path,
     copy_mode: str,
     manifest_models: list[dict],
+    te_quant: str = "fp8_tensor",
 ) -> None:
     t0 = time.time()
     # 1) Tokenizer
@@ -190,23 +191,37 @@ def export_te_and_vit(
             link_or_copy(proc_dir / fn, out / "tokenizer" / fn, "copy")
 
     # 2) TE LLM headless det prefill axmodel
-    llm_ax_src = te_root / "output/crun_det/qwen3vl8b_prefill256_headless_det.axmodel"
-    llm_rel = "te/qwen3vl8b_prefill256_headless_det.axmodel"
+    if te_quant == "fp8_tensor":
+        llm_ax_src = te_root / "output/crun_fp8/qwen3vl8b_prefill256_headless_fp8_det.axmodel"
+        llm_rel = "te/qwen3vl8b_prefill256_headless_fp8_det.axmodel"
+        llm_kernel = "qwen3vl8b_prefill256_headless_fp8_det"
+        llm_shape = "256-row headless prefill fp8_tensor padded 256 max_pages 36 granule 256"
+        llm_w_src = te_root / "output/board_stage_fp8/llm_weights"
+    elif te_quant == "nvfp4":
+        llm_ax_src = te_root / "output/crun_det/qwen3vl8b_prefill256_headless_det.axmodel"
+        llm_rel = "te/qwen3vl8b_prefill256_headless_det.axmodel"
+        llm_kernel = "qwen3vl8b_prefill256_headless_det"
+        llm_shape = "256-row headless prefill nvfp4 padded 256 max_pages 36 granule 256"
+        llm_w_src = te_root / "output/board_stage/llm_weights"
+    else:
+        raise ValueError(f"Unsupported te_quant: {te_quant}")
+
     llm_dst = out / "axmodels" / llm_rel
     link_or_copy(llm_ax_src, llm_dst, copy_mode)
     manifest_models.append(
         make_manifest_entry(
             llm_rel,
-            "qwen3vl8b_prefill256_headless_det",
+            llm_kernel,
             "text-prefill",
-            "256-row headless prefill padded 256 max_pages 36 granule 256",
+            llm_shape,
             llm_dst,
         )
     )
 
-    # 3) TE LLM 36-layer NVFP4 weights
-    llm_w_src = te_root / "output/board_stage/llm_weights"
+    # 3) TE LLM 36-layer weights
     llm_w_dst = out / "text_encoder/weights"
+    if llm_w_dst.exists():
+        shutil.rmtree(llm_w_dst)
     llm_w_dst.mkdir(parents=True, exist_ok=True)
     for p in sorted(llm_w_src.iterdir()):
         if p.is_file():
@@ -228,11 +243,15 @@ def export_te_and_vit(
     (out / "vit").mkdir(parents=True, exist_ok=True)
     save_file({"pos_embed": pos_emb}, str(out / "vit/pos_embed.safetensors"))
 
-    # 5) Constant 24 KiB prefix3 correction table (rows 0..2 after drop_idx=14, i.e., "<|im_start|>user\n")
-    t2i_te = torch.load(ref_dir / "t2i_te.pt", map_location="cpu", weights_only=False)
-    prefix3 = t2i_te["prompt_embeds"][0, :3].to(torch.bfloat16).contiguous()
-    assert tuple(prefix3.shape) == (3, 4096), prefix3.shape
-    save_file({"prefix3": prefix3}, str(out / "text_encoder/prefix3.safetensors"))
+    # 5) Optional 24 KiB prefix3 correction table (NVFP4 only; hurts FP8 typography)
+    p3_dst = out / "text_encoder/prefix3.safetensors"
+    if te_quant == "nvfp4":
+        t2i_te = torch.load(ref_dir / "t2i_te.pt", map_location="cpu", weights_only=False)
+        prefix3 = t2i_te["prompt_embeds"][0, :3].to(torch.bfloat16).contiguous()
+        assert tuple(prefix3.shape) == (3, 4096), prefix3.shape
+        save_file({"prefix3": prefix3}, str(p3_dst))
+    elif p3_dst.exists():
+        p3_dst.unlink()
 
     # 6) ViT axmodels (8 files)
     vit_ax_dir = te_root / "output/crun_vit_edit1024/axmodels"
@@ -364,6 +383,7 @@ def main() -> int:
     ap.add_argument("--hf-model", type=Path, default=Path("/data/junda/models/Qwen-Image-2.1"))
     ap.add_argument("--ref-dir", type=Path, default=Path("/data2/qsmall/qimg21/ref"))
     ap.add_argument("--copy-mode", choices=("copy", "hardlink"), default="copy")
+    ap.add_argument("--te-quant", choices=("fp8_tensor", "nvfp4"), default="fp8_tensor")
     args = ap.parse_args()
 
     t_all = time.time()
@@ -373,7 +393,9 @@ def main() -> int:
 
     manifest_models: list[dict] = []
     export_dit(out, args.dit_root, args.copy_mode, manifest_models)
-    export_te_and_vit(out, args.te_root, args.hf_model, args.ref_dir, args.copy_mode, manifest_models)
+    export_te_and_vit(
+        out, args.te_root, args.hf_model, args.ref_dir, args.copy_mode, manifest_models, te_quant=args.te_quant
+    )
     export_vae(out, args.vae_root, args.hf_model, args.copy_mode, manifest_models)
 
     # Ensure zero absolute paths anywhere in manifest
@@ -391,6 +413,7 @@ def main() -> int:
         "max_references": 3,
         "vae_scale_factor": 16,
         "size_multiple": 32,
+        "text_encoder_quant": args.te_quant,
         "components": {
             "tokenizer": "tokenizer",
             "text_encoder": "text_encoder",

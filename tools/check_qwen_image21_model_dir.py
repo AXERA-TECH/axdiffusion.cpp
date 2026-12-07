@@ -60,11 +60,26 @@ def check_dir(root: Path) -> int:
             errors.append(f"Shape missing padded/granule metadata: {m['purpose']} -> {m['shape']!r}")
 
     # Verify required non-axmodel assets
+    te_w_mf_path = root / "text_encoder/weights/manifest.json"
+    te_prefix3_required = True
+    if te_w_mf_path.exists():
+        te_w_mf = json.loads(te_w_mf_path.read_text())
+        te_meta = te_w_mf.get("_meta", {})
+        if isinstance(te_meta, dict) and te_meta.get("prefix3_required") is False:
+            te_prefix3_required = False
+        for k, v in te_w_mf.items():
+            if k == "_meta" or not isinstance(v, dict):
+                continue
+            bp = root / f"text_encoder/weights/{k}.bin"
+            if not bp.exists():
+                errors.append(f"Missing TE weight bank: text_encoder/weights/{k}.bin")
+            elif bp.stat().st_size != int(v["bytes"]):
+                errors.append(f"TE weight size mismatch for {k}.bin: disk={bp.stat().st_size} manifest={v['bytes']}")
+
     required_files = [
         "README.md",
         "tokenizer/tokenizer.json",
         "text_encoder/embed_tokens.safetensors",
-        "text_encoder/prefix3.safetensors",
         "text_encoder/weights/manifest.json",
         "vit/pos_embed.safetensors",
         "dit/blocks_layout.json",
@@ -72,6 +87,8 @@ def check_dir(root: Path) -> int:
         "vae/config.json",
         "vae/mid_attn_weights.safetensors",
     ]
+    if te_prefix3_required:
+        required_files.append("text_encoder/prefix3.safetensors")
     for rel in required_files:
         if not (root / rel).exists():
             errors.append(f"Missing required asset: {rel}")

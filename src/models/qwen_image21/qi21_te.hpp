@@ -1,4 +1,4 @@
-// Qwen-Image-2.1 Text Encoder (Qwen3-VL-8B NVFP4 headless prefill) and Vision Encoder (modular BF16 ViT).
+// Qwen-Image-2.1 Text Encoder (Qwen3-VL-8B FP8/NVFP4 headless prefill) and Vision Encoder (modular BF16 ViT).
 #pragma once
 
 #include <array>
@@ -67,7 +67,7 @@ public:
     int max_tokens() const { return kTextMaxTokens; }
 
     // Encodes token IDs with 3D M-RoPE cos/sin and optional vision features (for edit mode).
-    // Drops the first kDropIdx (14) system-prompt rows and applies prefix3 correction on kept rows [0..2].
+    // Drops the first kDropIdx (14) system-prompt rows and applies optional prefix3 correction (NVFP4 only).
     // Returns [seq_len - kDropIdx, 4096] BF16.
     std::vector<uint16_t> encode(const std::vector<int32_t> &ids,
                                  const std::vector<float> &cos_all,
@@ -88,7 +88,8 @@ private:
     std::vector<uint16_t> prefix3_;  // [3, 4096] BF16
 
     std::unique_ptr<Model> k_pre_;
-    std::unique_ptr<TensorBank> weights_;
+    std::vector<std::unique_ptr<TensorBank>> weight_banks_;
+    std::map<std::string, Buf> weight_bufs_;
     std::vector<std::string> weight_names_;
     DeviceBuffer kv_;
     DeviceBuffer x_buf_, pos_buf_, indptr_buf_, indices_buf_, last_buf_, loc_buf_;
