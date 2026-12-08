@@ -573,7 +573,7 @@ Qi21Dit::RunStats Qi21Dit::run(const std::vector<uint16_t> &prompt_embeds_bf16,
                      timing.prefill_s, tp_imgin_end - t_pre0, tp_scat_end - tp_imgin_end, tp_pre_exec, tp_kv_d2d,
                      timing.prefill_s - (tp_scat_end - t_pre0) - tp_pre_exec - tp_kv_d2d);
     }
-    progress("dit", 1, steps);
+    progress("denoise", 1, steps);
 
     // 3. Steps 1..steps-1: Target 32-layer loop with pre-built per-block Bindings & resident prefix KV.
     const double t_tgt0 = now_s();
@@ -686,7 +686,7 @@ Qi21Dit::RunStats Qi21Dit::run(const std::vector<uint16_t> &prompt_embeds_bf16,
             tt_euler += dte;
         }
 
-        progress("dit", step + 1, steps);
+        progress("denoise", step + 1, steps);
     }
 
     timing.target_s = now_s() - t_tgt0;
