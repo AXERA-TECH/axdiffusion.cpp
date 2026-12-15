@@ -39,6 +39,7 @@ struct Preset {
     double duration = 0;
     int frame_count = 0, latent_t = 0, latent_h = 0, latent_w = 0, audio_t = 0;
     bool sol_ready = false;
+    bool refined = false;  // stage 1 of the two-stage flow: the latent goes to the refiner, not the Sol VAE
 };
 
 std::string shape_text(const std::vector<int64_t> &shape) {
@@ -114,6 +115,7 @@ std::vector<Preset> load_presets(const ModelDir &dir) {
         v.latent_t = lat[0], v.latent_h = lat[1], v.latent_w = lat[2];
         v.audio_t = p.at("audio_t").get<int>();
         v.sol_ready = p.value("sol_ready", false);
+        v.refined = p.value("refined", false);
         out.push_back(std::move(v));
     }
     if (out.empty()) fail("config/presets.json has no presets");
@@ -452,7 +454,7 @@ public:
         const int frame_count = req.frames > 1 ? req.frames : int(std::llround(3.0 * kVideoFps));
         auto g = vhost::video_geometry_frames(frame_count, req.width, req.height);
         const Preset &preset = select_preset(req.width, req.height, g);
-        if (!preset.sol_ready)
+        if (!preset.sol_ready && !preset.refined)
             fail("preset " + preset.name + " has no Sol VAE decoder kernels in this model directory");
         if (preset.frame_count == g.frame_count) {
             if (g.latent_t != preset.latent_t || g.latent_h != preset.latent_h || g.latent_w != preset.latent_w ||
@@ -944,7 +946,7 @@ public:
         dump_f32("final_video_latent.safetensors",
                  {1, vhost::kLatentChannels, g.latent_t, g.latent_h, g.latent_w}, latent);
         dump_f32("final_audio_latent.safetensors", {1, vhost::kAudioChannels, 2, g.audio_t}, alatent);
-        decode_and_finish(latent, alatent, g, r, progress, t_all);
+        decode_and_finish(latent, alatent, g, r, progress, t_all, preset.refined);
         return r;
     }
 
@@ -1121,12 +1123,18 @@ private:
     }
 
     void decode_and_finish(const std::vector<float> &latent, const std::vector<float> &audio_latent,
-                           const vhost::Geometry &g, Result &r, Progress &progress, double t_all) {
+                           const vhost::Geometry &g, Result &r, Progress &progress, double t_all,
+                           bool refined = false) {
         SolVae::Timing st;
         progress("vae", 0, 2);
         PhaseScope decode_phase = this->decode_phase(r);
         double t0 = now_s();
-        auto frames = sol_->decode(latent, g.latent_t, g.latent_h, g.latent_w, st, &progress, "vae");
+        SolVideo frames;
+        if (refined)
+            AXD_LOG("video: the %dx%dx%d stage 1 latent is not decoded here (refiner stages pending), audio only",
+                    g.latent_t, g.latent_h, g.latent_w);
+        else
+            frames = sol_->decode(latent, g.latent_t, g.latent_h, g.latent_w, st, &progress, "vae");
         r.seconds["vae"] = now_s() - t0;
         r.video.width = frames.width;
         r.video.height = frames.height;

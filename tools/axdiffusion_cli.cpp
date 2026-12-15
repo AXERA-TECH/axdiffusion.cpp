@@ -139,16 +139,23 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "error: --aspect must be one of 21:9, 16:9, 4:3, 1:1, 3:4, 9:16\n");
             return 2;
         }
-        int short_edge = 0;
-        if (resolution == "240p") short_edge = 240;
+        int short_edge = 0, exact_w = 0, exact_h = 0;
+        const size_t cross = resolution.find('x');
+        auto number = [](const std::string &t) {
+            return !t.empty() && t.size() < 6 && t.find_first_not_of("0123456789") == std::string::npos;
+        };
+        if (cross != std::string::npos && number(resolution.substr(0, cross)) && number(resolution.substr(cross + 1))) {
+            exact_w = std::stoi(resolution.substr(0, cross));  // an explicit canvas, e.g. a stage 1 canvas
+            exact_h = std::stoi(resolution.substr(cross + 1));
+        } else if (resolution == "240p") short_edge = 240;
         else if (resolution == "360p") short_edge = 360;
         else if (resolution == "480p") short_edge = 480;
         else if (resolution == "768p") short_edge = 768;
         else {
-            std::fprintf(stderr, "error: --resolution must be 240p, 360p, 480p or 768p\n");
+            std::fprintf(stderr, "error: --resolution must be 240p, 360p, 480p, 768p or WxH\n");
             return 2;
         }
-        const auto canvas = axd::vhost::video_canvas(short_edge, aw, ah);
+        const auto canvas = exact_w ? std::array<int, 2>{exact_w, exact_h} : axd::vhost::video_canvas(short_edge, aw, ah);
         req.width = canvas[0];
         req.height = canvas[1];
         if (aligned_frames > 0) req.frames = aligned_frames;

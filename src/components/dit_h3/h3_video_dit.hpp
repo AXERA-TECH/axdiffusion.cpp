@@ -110,6 +110,7 @@ private:
         int padded = 0, granule = 0, rows = 0;
         int kv = 0;         // stream kernels: K/V workspace rows
         bool lora = false;  // stream kernels: takes the LoRA bypass inputs
+        int used = 0;       // stream kernels: built for exactly this many sequence rows (0 = any)
         std::unique_ptr<Model> model;
         Model &get();
     };
@@ -123,7 +124,8 @@ private:
     Shape &shape(int padded);
     Refiner &refiner_workspace(int rows);
     // FP8 stream blocks
-    int stream_kv(bool lora) const;  // K/V capacity in rows of the stream kernel set, or 0
+    // K/V capacity in rows of the stream kernel set: the largest one, or the smallest that holds `need` rows
+    int stream_kv(bool lora, int need = 0) const;
     Kernel &stream_kernel(std::vector<Kernel> &set, const char *what, bool lora, int kv);
     StreamWs &stream_workspace(int kv, int chunks);
     Buf run_blocks_stream(Shape &s, const vhost::Layout &layout, int padded, const std::vector<float> &t_emb, bool lora,
@@ -141,6 +143,7 @@ private:
     const VideoDitWeights &w_;
     std::vector<Kernel> blocks_, lora_blocks_, finals_, refiners_, refiner_norms_;
     std::vector<Kernel> stream_qkv_, stream_attn_, stream_mlp_, stream_final_;
+    std::vector<Kernel> stream_attn_exact_, stream_mlp_exact_;
     std::unique_ptr<StreamWs> stream_ws_;
     std::map<int, std::unique_ptr<Shape>> shapes_;
     std::map<int, std::unique_ptr<Refiner>> refiners_ws_;

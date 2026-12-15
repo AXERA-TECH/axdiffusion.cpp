@@ -807,14 +807,27 @@ int audio_padded_steps(int audio_t) {
 std::vector<AudioChunk> audio_chunk_plan(int audio_t) {
     const int steps = audio_padded_steps(audio_t);
     std::vector<AudioChunk> out;
-    for (int c0 = 0; c0 < steps; c0 += kAudioMaxLatentSteps) {
+    auto add = [&](int c0, int c1) {
         AudioChunk c;
         c.c0 = c0;
-        c.c1 = std::min(steps, c0 + kAudioMaxLatentSteps);
+        c.c1 = c1;
         c.a = std::max(0, c0 - kAudioHalo);
-        c.b = std::min(steps, c.c1 + kAudioHalo);
+        c.b = std::min(steps, c1 + kAudioHalo);
         out.push_back(c);
+    };
+    if (steps <= 2 * kAudioMaxLatentSteps) {
+        for (int c0 = 0; c0 < steps; c0 += kAudioMaxLatentSteps) add(c0, std::min(steps, c0 + kAudioMaxLatentSteps));
+        return out;
     }
+    // Longer clips: the decoder kernels exist for a full chunk with a halo on one side. Interior chunks need a
+    // halo on both sides, so they keep a narrower centre and their span has that same length.
+    const int inner = kAudioMaxLatentSteps - kAudioHalo, last = steps - kAudioMaxLatentSteps;
+    add(0, kAudioMaxLatentSteps);
+    for (int c0 = kAudioMaxLatentSteps; c0 < last; c0 += inner) {
+        const int start = std::min(c0, last - inner);
+        add(start, start + inner);
+    }
+    add(last, steps);
     return out;
 }
 

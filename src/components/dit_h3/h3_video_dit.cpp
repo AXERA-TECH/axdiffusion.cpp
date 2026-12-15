@@ -66,6 +66,7 @@ struct VideoDit::Shape {
 // Buffers of the FP8 stream blocks. One K/V workspace and one set of 512-row scratch buffers serve every chunk;
 // only the per-chunk Q buffers scale with the sequence.
 struct VideoDit::StreamWs {
+    std::unique_ptr<DeviceBuffer> unit;  // FP32 1.0 for the exact-length MLP's LoRA scale inputs
     int kv = 0, chunks = 0;
     DeviceBuffer k_ws, v_ws, q_chunks, attn_ws, residual, ffn, attn_out;
     DeviceBuffer positions, ctrl_i32, ctrl_u32, offsets;
@@ -116,6 +117,7 @@ VideoDit::VideoDit(const ModelDir &dir, const VideoDitWeights &w) : dir_(dir), w
             k.what = purpose + ": " + e.shape;
             k.kv = ModelDir::shape_int(e.shape, "kv ", 0);
             k.lora = e.shape.find("lora") != std::string::npos;
+            k.used = ModelDir::shape_int(e.shape, "used ", 0);
             out.push_back(std::move(k));
         }
     };
@@ -123,6 +125,8 @@ VideoDit::VideoDit(const ModelDir &dir, const VideoDitWeights &w) : dir_(dir), w
     add_stream("dit-stream-attention", stream_attn_);
     add_stream("dit-stream-mlp", stream_mlp_);
     add_stream("dit-stream-final", stream_final_);
+    add_stream("dit-stream-attention-exact", stream_attn_exact_);
+    add_stream("dit-stream-mlp-exact", stream_mlp_exact_);
     if (w_.fp8) {
         if (stream_qkv_.empty() || stream_attn_.empty() || stream_mlp_.empty() || stream_final_.empty())
             fail("video model directory has FP8 stream weights but no dit-stream-* kernels");
@@ -145,13 +149,15 @@ VideoDit::VideoDit(const ModelDir &dir, const VideoDitWeights &w) : dir_(dir), w
 
 VideoDit::~VideoDit() = default;
 
-int VideoDit::stream_kv(bool lora) const {
+int VideoDit::stream_kv(bool lora, int need) const {
     int best = 0;
     for (auto &q : stream_qkv_) {
         if (q.lora != lora) continue;
         bool attn = false;
         for (auto &a : stream_attn_) attn = attn || (a.lora == lora && a.kv == q.kv);
-        if (attn) best = std::max(best, q.kv);
+        if (!attn) continue;
+        if (!need) best = std::max(best, q.kv);
+        else if (q.kv >= need && (!best || q.kv < best)) best = q.kv;
     }
     return best;
 }
@@ -438,6 +444,8 @@ VideoDitResult VideoDit::run(const std::vector<uint16_t> &text_hidden, int text_
                       : vhost::packed_layout(g, text_rows, reference_latent_hw,
                                              text_tags.empty() ? nullptr : &text_tags);
     const int padded = pick_padded(layout.used, lora);
+    AXD_LOG("video sequence: %d rows (text %d, video %d, audio %d), buffers %d", layout.used, layout.text_len,
+            layout.g.video_rows, layout.g.audio_rows, padded);
     if (!padded) fail("no video DiT runtime tier accepts used=" + std::to_string(layout.used));
     if (int(video_rows.size()) != g.video_rows * kPatchDim) fail("video noise row count mismatch");
     if (int(audio_rows.size()) != g.audio_rows * vhost::kAudioPatchDim) fail("audio noise row count mismatch");
@@ -777,12 +785,24 @@ Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padde
     const int used = layout.used;
     const int chunks = (used + kStreamTile - 1) / kStreamTile;
     if (chunks * kStreamTile != padded) fail("video stream DiT: buffers are not whole chunks");
-    const int kv = stream_kv(lora);
-    if (chunks * kStreamTile > kv) fail("video stream DiT: " + std::to_string(used) + " rows exceed the K/V capacity");
+    const int kv = stream_kv(lora, chunks * kStreamTile);
+    if (!kv) fail("video stream DiT: " + std::to_string(used) + " rows exceed the K/V capacity");
     auto &ws = stream_workspace(kv, chunks);
     Model &qkv = stream_kernel(stream_qkv_, "QKV", lora, kv).get();
-    Model &attn = stream_kernel(stream_attn_, "attention", lora, kv).get();
-    Model &mlp = stream_kernel(stream_mlp_, "MLP", lora, 0).get();
+    // kernels built for exactly this sequence length replace the generic attention and MLP when present
+    Kernel *exact_attn = nullptr, *exact_mlp = nullptr;
+    for (auto &k : stream_attn_exact_)
+        if (k.lora == lora && k.kv == kv && k.used == used) exact_attn = &k;
+    for (auto &k : stream_mlp_exact_)
+        if (k.lora == lora && k.used == used) exact_mlp = &k;
+    const bool exact = exact_attn && exact_mlp;
+    Model &attn = exact ? exact_attn->get() : stream_kernel(stream_attn_, "attention", lora, kv).get();
+    Model &mlp = exact ? exact_mlp->get() : stream_kernel(stream_mlp_, "MLP", lora, 0).get();
+    if (exact && !ws.unit) {
+        ws.unit = std::make_unique<DeviceBuffer>(4, "video-stream-unit");
+        const float one = 1.0f;
+        ws.unit->buf().upload(&one, 4);
+    }
     if (!stream_) stream_ = std::make_unique<Stream>();
 
     const size_t row = size_t(kDitHidden) * 2;
@@ -861,6 +881,11 @@ Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padde
             m["fc2_lora_a"] = T("fc2.lora_A");
             m["fc2_lora_b"] = T("fc2.lora_B");
         }
+        if (exact) {  // the packed B matrices already carry the LoRA scale; the FFN buffer is scratch only
+            m["fc1_lora_scale"] = *ws.unit;
+            m["fc2_lora_scale"] = *ws.unit;
+            m["ffn_workspace"] = ws.ffn;
+        }
         for (int c = 0; c < chunks; ++c) {
             a["q_chunk"] = q_chunk(c);
             a["x"] = x_chunk(cur, c);
@@ -869,7 +894,8 @@ Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padde
                                       {"residual_workspace", ws.residual},
                                       {"attention_output", ws.attn_out}});
             m["combined_indices"] = idx_chunk(c);
-            mlp.submit(*stream_, m, {{"ffn_workspace", ws.ffn}, {"output", x_chunk(next, c)}});
+            if (exact) mlp.submit(*stream_, m, {{"output", x_chunk(next, c)}});
+            else mlp.submit(*stream_, m, {{"ffn_workspace", ws.ffn}, {"output", x_chunk(next, c)}});
         }
         stream_->sync();  // the queued launches read this block's weights and the adaln upload buffer
         if (w_.stream) w_.stream->release(layer);
