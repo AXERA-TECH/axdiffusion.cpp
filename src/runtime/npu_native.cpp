@@ -393,13 +393,19 @@ Model::Model(const std::string &path) : path_(path) {
     io->in.resize(inputs_.size());
     io->out.resize(outputs_.size());
     io_ = io;
-    for (auto &o : outputs_) default_outputs_.emplace(o.name, DeviceBuffer(o.size, o.name));
 }
 
 Model::~Model() {
     default_outputs_.clear();
     delete static_cast<NativeIO *>(io_);
     if (model_id_) AX_ENGINE_DestroyHandle(reinterpret_cast<AX_ENGINE_HANDLE>(model_id_));
+}
+
+// Outputs the caller does not bind get a buffer of their own the first time that happens.
+Buf Model::default_output(const std::string &name, size_t size) {
+    auto it = default_outputs_.find(name);
+    if (it == default_outputs_.end()) it = default_outputs_.emplace(name, DeviceBuffer(size, name)).first;
+    return it->second.buf();
 }
 
 bool Model::has_input(const std::string &name) const {
@@ -459,7 +465,7 @@ void Model::bind(const Bindings &inputs, const Bindings &outputs) {
     for (size_t i = 0; i < outputs_.size(); ++i) {
         auto &out = outputs_[i];
         auto it = outputs.find(out.name);
-        Buf bf = it != outputs.end() ? it->second : default_outputs_.at(out.name).buf();
+        Buf bf = it != outputs.end() ? it->second : default_output(out.name, out.size);
         if (bf.size < out.size) fail(path_ + ": output '" + out.name + "' buffer too small");
         AX_ENGINE_IO_BUFFER_T b;
         std::memset(&b, 0, sizeof(b));

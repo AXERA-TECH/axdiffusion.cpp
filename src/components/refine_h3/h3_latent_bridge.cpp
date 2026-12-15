@@ -11,19 +11,6 @@ namespace axd {
 namespace {
 constexpr int kH3Channels = 24, kUpWidth = 512, kAdIn = 384, kAdWidth = 752, kAdHidden = 1504, kLtxChannels = 128;
 constexpr int kH3Clip = 17, kH3Stride = 4, kH3Drop = 3, kLtxStride = 8;
-const char *kPurposes[] = {"refine-norm-denorm",   "refine-conv3d-prepacked", "refine-conv3d",    "refine-groupnorm",
-                           "refine-groupnorm-mod", "refine-temporal-conv",    "refine-pointwise", "refine-upsample2x",
-                           "refine-align",         "refine-gated-mlp"};
-
-std::string shape_key(const std::vector<std::pair<std::string, std::vector<int64_t>>> &in) {
-    std::string k;
-    for (auto &[name, shape] : in) {
-        k += name;
-        for (auto d : shape) k += "," + std::to_string(d);
-        k += ";";
-    }
-    return k;
-}
 }  // namespace
 
 int bridge_ltx_pixel_frames(int h3_frames) {
@@ -120,47 +107,14 @@ std::unique_ptr<LatentBridgeWeights> load_latent_bridge_weights(const ModelDir &
     return w;
 }
 
-LatentBridge::LatentBridge(const ModelDir &dir, const LatentBridgeWeights &w) : dir_(dir), w_(w) {
-    for (auto purpose : kPurposes)
-        for (auto &e : dir_.entries(purpose)) entries_.push_back(e);
-    if (entries_.empty()) fail("video model directory has no refine-* kernels (upscaler and adapter)");
-}
+LatentBridge::LatentBridge(const ModelDir &dir, const LatentBridgeWeights &w)
+    : w_(w),
+      k_(dir,
+         {"refine-norm-denorm", "refine-conv3d-prepacked", "refine-conv3d", "refine-groupnorm", "refine-groupnorm-mod",
+          "refine-temporal-conv", "refine-pointwise", "refine-upsample2x", "refine-align", "refine-gated-mlp"},
+         "the latent upscaler and adapter") {}
 
 LatentBridge::~LatentBridge() = default;
-
-Model &LatentBridge::model(const char *purpose, const Shapes &in) {
-    const std::string key = std::string(purpose) + "/" + shape_key(in);
-    auto found = models_.find(key);
-    if (found != models_.end()) return *found->second;
-    const ModelEntry *hit = nullptr;
-    for (auto &e : entries_) {
-        if (e.purpose != purpose) continue;
-        bool ok = true;
-        for (auto &[name, shape] : in) {
-            auto *s = e.input(name);
-            if (!s || *s != shape) { ok = false; break; }
-        }
-        if (ok) { hit = &e; break; }
-    }
-    if (!hit) fail("no " + std::string(purpose) + " kernel for " + shape_key(in));
-    auto m = std::make_unique<Model>(dir_.file("axmodels/" + hit->file));
-    auto &ref = *m;
-    models_[key] = std::move(m);
-    return ref;
-}
-
-void LatentBridge::call(const char *purpose, const std::vector<In> &in, const Buf &out) {
-    Shapes shapes;
-    Bindings b;
-    for (auto &i : in) {
-        size_t n = 1;
-        for (auto d : i.shape) n *= size_t(d);
-        if (i.buf.size < n) fail(std::string(purpose) + ": input " + i.name + " is smaller than its shape");
-        shapes.push_back({i.name, i.shape});
-        b[i.name] = i.buf;
-    }
-    model(purpose, shapes).run(b, {{"output", out}});
-}
 
 // The upscaler: conv_in, residual and temporal blocks at the input size, 2x bilinear upsampling in space, the same
 // kinds of blocks at the output size, norm_out + conv_out. Long clips run as overlapping temporal segments that

@@ -11,6 +11,7 @@
 #include "model_dir.hpp"
 #include "npu.hpp"
 #include "safetensors.hpp"
+#include "shape_kernels.hpp"
 
 namespace axd {
 
@@ -53,21 +54,13 @@ public:
                            Timing &timing, std::vector<float> *upscaled = nullptr);
 
 private:
-    using Shapes = std::vector<std::pair<std::string, std::vector<int64_t>>>;
-    Model &model(const char *purpose, const Shapes &in);
-    struct In {
-        const char *name;
-        Buf buf;
-        std::vector<int64_t> shape;
-    };
-    void call(const char *purpose, const std::vector<In> &in, const Buf &out);
+    using In = ShapeKernels::In;
+    void call(const char *purpose, const std::vector<In> &in, const Buf &out) { k_.call(purpose, in, out); }
     DeviceBuffer upscale(const std::vector<float> &latent, int T, int H, int W);
     std::vector<float> adapt(const Buf &upscaled, int T, int H, int W, int frame_count, int &out_t);
 
-    const ModelDir &dir_;
     const LatentBridgeWeights &w_;
-    std::vector<ModelEntry> entries_;
-    std::map<std::string, std::unique_ptr<Model>> models_;
+    ShapeKernels k_;
     DeviceBuffer none_;  // placeholder for an unused residual input
 };
 

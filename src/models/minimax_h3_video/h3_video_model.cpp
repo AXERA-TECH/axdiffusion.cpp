@@ -15,6 +15,8 @@
 #include "edit_host.hpp"
 #include "h3_image_vae_encoder.hpp"
 #include "h3_latent_bridge.hpp"
+#include "ltx_refiner.hpp"
+#include "ltx_video_decoder.hpp"
 #include "h3_video_dit.hpp"
 #include "json.hpp"
 #include "model.hpp"
@@ -315,13 +317,24 @@ public:
             bridge_w_ = load_latent_bridge_weights(*dir_, low_memory_);
             phase("latent bridge weights");
         }
+        if (dir_->exists("refine/ltx_vae.safetensors")) {
+            ltx_vae_w_ = load_ltx_vae_weights(*dir_, low_memory_);
+            phase("LTX VAE weights");
+        }
+        if (dir_->exists("refine/ltx_dit/shared.safetensors")) {
+            if (!low_memory_) fail("the refiner weights are streamed: the two-stage model needs low memory mode");
+            refiner_w_ = load_ltx_refiner_weights(*dir_, true);
+            phase("LTX refiner weights");
+        }
         if (low_memory_) {
             // One arena, as large as the largest phase; the phases of a request use it in turn.
             const size_t text = text_w_->embed_bank->bytes() + text_w_->stream_bytes();
             const size_t dit = dit_w_->shared->bytes() + dit_w_->stream_bytes();
             const size_t decode = sol_w_->bank->bytes() + audio_w_->bank->bytes();
             const size_t bridge = bridge_w_ ? bridge_w_->bank->bytes() : 0;
-            const size_t need = std::max({text, dit, decode, bridge});
+            const size_t ltx_vae = ltx_vae_w_ ? ltx_vae_w_->bank->bytes() : 0;
+            const size_t refine = refiner_w_ ? refiner_w_->shared->bytes() + refiner_w_->stream_bytes() : 0;
+            const size_t need = std::max({text, dit, decode, bridge, ltx_vae, refine});
             // room for alignment and for the ends of slabs that the next tensor does not fit into
             const size_t bytes = (need + need / 16 + (size_t(256) << 20) + 4095) / 4096 * 4096;
             arena_ = std::make_unique<Arena>("weights", bytes, size_t(2) << 30);
@@ -330,6 +343,8 @@ public:
             sol_w_->bank->place_in(*arena_);
             audio_w_->bank->place_in(*arena_);
             if (bridge_w_) bridge_w_->bank->place_in(*arena_);
+            if (ltx_vae_w_) ltx_vae_w_->bank->place_in(*arena_);
+            if (refiner_w_) refiner_w_->shared->place_in(*arena_);
             AXD_LOG("low memory: weight arena %.2f GiB in %zu slabs (text %.2f, DiT %.2f, decoders %.2f GiB)",
                     arena_->capacity() / 1073741824.0, arena_->slabs(), text / 1073741824.0, dit / 1073741824.0,
                     decode / 1073741824.0);
@@ -340,6 +355,8 @@ public:
         sol_ = std::make_unique<SolVae>(*dir_, *sol_w_);
         audio_ = std::make_unique<AudioBigVGAN>(*dir_, *audio_w_);
         if (bridge_w_) bridge_ = std::make_unique<LatentBridge>(*dir_, *bridge_w_);
+        if (ltx_vae_w_) ltx_vae_ = std::make_unique<LtxVideoDecoder>(*dir_, *ltx_vae_w_);
+        if (refiner_w_) refiner_ = std::make_unique<LtxRefiner>(*dir_, *refiner_w_);
         phase("video kernels");
         load_s_ = now_s() - t0;
         size_t used = 0, total = 0;
@@ -349,6 +366,12 @@ public:
     }
 
     ~H3VideoModel() override {
+        refiner_.reset();
+        ltx_vae_.reset();
+        bridge_.reset();
+        refiner_w_.reset();
+        ltx_vae_w_.reset();
+        bridge_w_.reset();
         sol_.reset();
         audio_.reset();
         vae_enc_.reset();
@@ -954,14 +977,19 @@ public:
         dump_f32("final_video_latent.safetensors",
                  {1, vhost::kLatentChannels, g.latent_t, g.latent_h, g.latent_w}, latent);
         dump_f32("final_audio_latent.safetensors", {1, vhost::kAudioChannels, 2, g.audio_t}, alatent);
-        if (preset.refined && bridge_) {
+        std::vector<float> ltx;
+        int ltx_t = 0;
+        if (preset.refined) {
+            if (!bridge_ || !ltx_vae_ || !refiner_)
+                fail("preset " + preset.name +
+                     " needs the refiner files (refine/stage15.safetensors, refine/ltx_dit, refine/ltx_prompt.safetensors, "
+                     "refine/ltx_vae.safetensors)");
             // stage 1.5: 2x latent upscaler, then the adapter into the refiner's latent space
             progress("bridge", 0, 1);
             PhaseScope phase = bridge_phase(r);
             LatentBridge::Timing bt;
-            int ltx_t = 0;
             std::vector<float> upscaled;
-            auto ltx = bridge_->run(latent, g.latent_t, g.latent_h, g.latent_w, g.frame_count, ltx_t, bt,
+            ltx = bridge_->run(latent, g.latent_t, g.latent_h, g.latent_w, g.frame_count, ltx_t, bt,
                                     debug_dump_dir().empty() ? nullptr : &upscaled);
             phase.end();
             r.seconds["upscale"] = bt.upscale;
@@ -972,8 +1000,21 @@ public:
                 dump_f32("stage15_upscaled.safetensors",
                          {1, vhost::kLatentChannels, g.latent_t, 2 * g.latent_h, 2 * g.latent_w}, upscaled);
             dump_f32("stage15_ltx_latent.safetensors", {1, 128, ltx_t, g.latent_h, g.latent_w}, ltx);
+            // stage 2: the refiner denoises the adapter's latent; its first frame stays as it is
+            progress("refine", 0, 3);
+            PhaseScope refine = refine_phase(r);
+            LtxRefiner::Timing rt;
+            ltx = refiner_->run(ltx, ltx_t, g.latent_h, g.latent_w, req.seed, rt, &progress, "refine");
+            refine.end();
+            r.seconds["refine"] = rt.steps;
+            r.metrics["refine_prepare_s"] = rt.prepare;
+            r.metrics["refine_blocks_s"] = rt.blocks;
+            r.metrics["refine_weight_wait_s"] = rt.wait;
+            AXD_LOG("video refine: %d steps %.2f s (blocks %.2f s, waited %.2f s for weights, read time %.2f s), prepare %.2f s",
+                    rt.step_count, rt.steps, rt.blocks, rt.wait, rt.io, rt.prepare);
+            dump_f32("stage2_ltx_latent.safetensors", {1, 128, ltx_t, g.latent_h, g.latent_w}, ltx);
         }
-        decode_and_finish(latent, alatent, g, r, progress, t_all, preset.refined);
+        decode_and_finish(latent, alatent, g, r, progress, t_all, preset.refined ? &ltx : nullptr, ltx_t);
         return r;
     }
 
@@ -1054,6 +1095,28 @@ private:
         if (!low_memory_) return {};
         return PhaseScope(
             this, "bridge", r, [this] { bridge_w_->bank->materialize(); }, [this] { bridge_w_->bank->unload(); });
+    }
+    PhaseScope refine_phase(Result &r) {
+        return PhaseScope(
+            this, "refine", r,
+            [this] {
+                refiner_w_->shared->materialize();
+                refiner_w_->begin_stream(*arena_);
+            },
+            [this] {
+                refiner_w_->end_stream();
+                refiner_w_->shared->unload();
+            });
+    }
+    PhaseScope ltx_vae_phase(Result &r) {
+        if (!low_memory_) return {};
+        return PhaseScope(
+            this, "ltx vae", r, [this] { ltx_vae_w_->bank->materialize(); }, [this] { ltx_vae_w_->bank->unload(); });
+    }
+    PhaseScope audio_phase(Result &r) {
+        if (!low_memory_) return {};
+        return PhaseScope(
+            this, "audio decoder", r, [this] { audio_w_->bank->materialize(); }, [this] { audio_w_->bank->unload(); });
     }
     PhaseScope decode_phase(Result &r) {
         if (!low_memory_) return {};
@@ -1156,18 +1219,29 @@ private:
 
     void decode_and_finish(const std::vector<float> &latent, const std::vector<float> &audio_latent,
                            const vhost::Geometry &g, Result &r, Progress &progress, double t_all,
-                           bool refined = false) {
+                           const std::vector<float> *refiner_latent = nullptr, int refiner_t = 0) {
         SolVae::Timing st;
-        progress("vae", 0, 2);
-        PhaseScope decode_phase = this->decode_phase(r);
-        double t0 = now_s();
         SolVideo frames;
-        if (refined)
-            AXD_LOG("video: the %dx%dx%d stage 1 latent is not decoded here (refiner stages pending), audio only",
-                    g.latent_t, g.latent_h, g.latent_w);
-        else
+        double t0 = now_s();
+        if (refiner_latent) {
+            // two-stage flow: the picture comes from the refiner's latent through the LTX video VAE
+            progress("vae", 0, 1);
+            PhaseScope phase = ltx_vae_phase(r);
+            LtxVideoDecoder::Timing lt;
+            frames = ltx_vae_->decode(*refiner_latent, refiner_t, g.latent_h, g.latent_w, lt, &progress, "vae");
+            phase.end();
+            r.metrics["ltx_vae_decode_s"] = lt.decode;
+            r.metrics["ltx_vae_rgb_s"] = lt.rgb;
+            AXD_LOG("video ltx_vae: %d tiles, decode %.2f s, to RGB %.2f s", lt.tiles, lt.decode, lt.rgb);
+            r.seconds["vae"] = now_s() - t0;
+        }
+        PhaseScope decode_phase = refiner_latent ? this->audio_phase(r) : this->decode_phase(r);
+        if (!refiner_latent) {
+            progress("vae", 0, 2);
+            t0 = now_s();
             frames = sol_->decode(latent, g.latent_t, g.latent_h, g.latent_w, st, &progress, "vae");
-        r.seconds["vae"] = now_s() - t0;
+            r.seconds["vae"] = now_s() - t0;
+        }
         r.video.width = frames.width;
         r.video.height = frames.height;
         r.video.fps = kVideoFps;
@@ -1179,6 +1253,7 @@ private:
             f.rgb.assign(frames.rgb.begin() + size_t(i) * frames.width * frames.height * 3,
                          frames.rgb.begin() + size_t(i + 1) * frames.width * frames.height * 3);
         }
+        std::vector<uint8_t>().swap(frames.rgb);
         r.metrics["frames"] = frames.frames;
         r.metrics["sol_embed_s"] = st.embed;
         r.metrics["sol_layers_s"] = st.layers;
@@ -1242,6 +1317,10 @@ private:
     std::unique_ptr<AudioBigVGAN> audio_;
     std::unique_ptr<LatentBridgeWeights> bridge_w_;
     std::unique_ptr<LatentBridge> bridge_;
+    std::unique_ptr<LtxVaeWeights> ltx_vae_w_;
+    std::unique_ptr<LtxVideoDecoder> ltx_vae_;
+    std::unique_ptr<LtxRefinerWeights> refiner_w_;
+    std::unique_ptr<LtxRefiner> refiner_;
     std::unique_ptr<VisionEncoder> vit_;
     std::unique_ptr<VaeEncoder> vae_enc_;
     std::vector<Preset> presets_;

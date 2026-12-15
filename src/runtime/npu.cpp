@@ -331,7 +331,6 @@ Model::Model(const std::string &path) : path_(path) {
     axclrtEngineIO io = nullptr;
     check(axclrtEngineCreateIO(info, &io), "CreateIO " + path);
     io_ = io;
-    for (auto &o : outputs_) default_outputs_.emplace(o.name, DeviceBuffer(o.size, o.name));
 }
 
 Model::~Model() {
@@ -339,6 +338,13 @@ Model::~Model() {
     if (io_) axclrtEngineDestroyIO(io_);
     if (io_info_) axclrtEngineDestroyIOInfo(io_info_);
     if (model_id_) axclrtEngineUnload(model_id_);
+}
+
+// Outputs the caller does not bind get a buffer of their own the first time that happens.
+Buf Model::default_output(const std::string &name, size_t size) {
+    auto it = default_outputs_.find(name);
+    if (it == default_outputs_.end()) it = default_outputs_.emplace(name, DeviceBuffer(size, name)).first;
+    return it->second.buf();
 }
 
 bool Model::has_input(const std::string &name) const {
@@ -391,7 +397,7 @@ void Model::bind(const Bindings &inputs, const Bindings &outputs) {
     }
     for (auto &out : outputs_) {
         auto it = outputs.find(out.name);
-        Buf b = it != outputs.end() ? it->second : default_outputs_.at(out.name).buf();
+        Buf b = it != outputs.end() ? it->second : default_output(out.name, out.size);
         if (b.size < out.size) fail(path_ + ": output '" + out.name + "' buffer too small");
         check(axclrtEngineSetOutputBufferByName(io_, out.name.c_str(), b.ptr, out.size), "bind output " + out.name);
     }

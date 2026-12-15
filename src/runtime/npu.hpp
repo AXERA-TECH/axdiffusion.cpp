@@ -170,6 +170,7 @@ private:
     void *io_info_ = nullptr;
     void *io_ = nullptr;
     std::vector<IO> inputs_, outputs_;
+    Buf default_output(const std::string &name, size_t size);
     std::map<std::string, DeviceBuffer> default_outputs_;
 };
 
