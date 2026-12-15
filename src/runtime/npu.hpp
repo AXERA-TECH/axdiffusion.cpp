@@ -66,10 +66,20 @@ private:
     size_t size_ = 0;
 };
 
+// Largest single device allocation the backend accepts, or 0 when there is no limit.
+size_t device_max_block();
+// Read a file range straight into device memory (the calling thread must be bound to the runtime).
+void device_read_file(const Buf &dst, int fd, uint64_t offset, size_t n);
+
+class Arena;
+
 // Many named tensors packed (256-byte aligned) into one allocation.
 class TensorBank {
 public:
     explicit TensorBank(std::string name) : name_(std::move(name)) {}
+    // Take the storage from `arena` instead of owning it (low-memory serving). The bank then lives until the
+    // arena is rewound past it; call before allocate()/materialize().
+    void place_in(Arena &arena);
     // Reserve space; data is copied when materialize() runs. `src` must stay valid until then.
     void add(const std::string &name, const void *src, size_t size);
     // Entry read from a file range (pread) when materialized; `fd` must stay open until then.
@@ -95,7 +105,9 @@ private:
     std::vector<Pending> pending_;
     std::map<std::string, Buf> entries_;
     size_t total_ = 0;
-    std::vector<DeviceBuffer> storage_;  // one block (AXCL) or several (native)
+    bool allocated_ = false;
+    Arena *arena_ = nullptr;
+    std::vector<DeviceBuffer> storage_;  // one block (AXCL) or several (native); unused when placed in an arena
 };
 
 // Allocate every bank, then copy all pending sources with `threads` workers (<= 64 MB per job). Weight files are

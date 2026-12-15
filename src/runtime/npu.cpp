@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "axcl.h"
+#include "arena.hpp"
 #include "common.hpp"
 
 namespace axd {
@@ -159,26 +160,55 @@ DeviceBuffer &DeviceBuffer::operator=(DeviceBuffer &&o) noexcept {
     return *this;
 }
 
+size_t device_max_block() { return 0; }
+
+void device_read_file(const Buf &dst, int fd, uint64_t offset, size_t n) {
+    if (n > dst.size) fail("device_read_file: range larger than the device buffer");
+    thread_local std::vector<uint8_t> bounce;
+    bounce.resize(std::min(n, kCopyChunk));
+    for (size_t done = 0; done < n;) {
+        const size_t step = std::min(kCopyChunk, n - done);
+        for (size_t got = 0; got < step;) {
+            ssize_t r = ::pread(fd, bounce.data() + got, step - got, off_t(offset + done + got));
+            if (r <= 0) fail("weight file read failed: errno " + std::to_string(errno));
+            got += size_t(r);
+        }
+        dst.upload(bounce.data(), step, done);
+        done += step;
+    }
+    drop_cache(fd, offset, n);
+}
+
 // ---------------------------------------------------------------- TensorBank
 void TensorBank::add(const std::string &name, const void *src, size_t size) {
-    if (!storage_.empty()) fail("tensor bank " + name_ + " already materialized");
+    if (allocated_) fail("tensor bank " + name_ + " already materialized");
     size_t offset = (total_ + 255) / 256 * 256;
     pending_.push_back({name, offset, src, size});
     total_ = offset + size;
 }
 
 void TensorBank::add_file(const std::string &name, int fd, uint64_t file_offset, size_t size) {
-    if (!storage_.empty()) fail("tensor bank " + name_ + " already materialized");
+    if (allocated_) fail("tensor bank " + name_ + " already materialized");
     size_t offset = (total_ + 255) / 256 * 256;
     pending_.push_back({name, offset, nullptr, size, fd, file_offset});
     total_ = offset + size;
 }
 
 void TensorBank::allocate() {
-    if (!storage_.empty()) return;
+    if (allocated_) return;
+    allocated_ = true;
+    if (arena_) {
+        for (auto &p : pending_) entries_[p.name] = arena_->alloc(p.size, 256);
+        return;
+    }
     storage_.emplace_back(total_, name_);
     Buf all = storage_.front().buf();
     for (auto &p : pending_) entries_[p.name] = all.view(p.offset, p.size);
+}
+
+void TensorBank::place_in(Arena &arena) {
+    if (allocated_) fail("tensor bank " + name_ + " already materialized");
+    arena_ = &arena;
 }
 
 void TensorBank::fill() {
@@ -186,7 +216,7 @@ void TensorBank::fill() {
 }
 
 void TensorBank::materialize() {
-    if (!storage_.empty() && pending_.empty()) return;
+    if (allocated_ && pending_.empty()) return;
     materialize_parallel({this}, 1);
 }
 
@@ -202,12 +232,12 @@ void materialize_parallel(const std::vector<TensorBank *> &banks, unsigned threa
     std::vector<Job> jobs;
     for (auto *b : banks) {
         b->allocate();
-        Buf all = b->storage_.front().buf();
         for (auto &p : b->pending_) {
             if (!p.src && p.fd < 0) continue;
+            const Buf dst = b->entries_.at(p.name);
             for (size_t o = 0; o < p.size; o += kJob) {
                 size_t n = std::min(kJob, p.size - o);
-                jobs.push_back({all.view(p.offset + o, n), p.src ? static_cast<const uint8_t *>(p.src) + o : nullptr,
+                jobs.push_back({dst.view(o, n), p.src ? static_cast<const uint8_t *>(p.src) + o : nullptr,
                                 p.fd, p.file_offset + o, n});
             }
         }

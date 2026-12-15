@@ -17,6 +17,7 @@
 
 #include "ax_engine_api.h"
 #include "ax_sys_api.h"
+#include "arena.hpp"
 #include "common.hpp"
 
 namespace axd {
@@ -216,23 +217,43 @@ DeviceBuffer &DeviceBuffer::operator=(DeviceBuffer &&o) noexcept {
     return *this;
 }
 
+size_t device_max_block() { return kMaxBlock; }
+
+void device_read_file(const Buf &dst, int fd, uint64_t offset, size_t n) {
+    if (n > dst.size) fail("device_read_file: range larger than the device buffer");
+    // read straight into the device mapping, then write the cache lines back for the NPU
+    auto *d = static_cast<uint8_t *>(dst.ptr);
+    for (size_t done = 0; done < n;) {
+        ssize_t r = ::pread(fd, d + done, n - done, off_t(offset + done));
+        if (r <= 0) fail("weight file read failed: errno " + std::to_string(errno));
+        done += size_t(r);
+    }
+    drop_cache(fd, offset, n);
+    cpu_end_write(d, n);
+}
+
 // ---------------------------------------------------------------- TensorBank
 void TensorBank::add(const std::string &name, const void *src, size_t size) {
-    if (!storage_.empty()) fail("tensor bank " + name_ + " already materialized");
+    if (allocated_) fail("tensor bank " + name_ + " already materialized");
     size_t offset = (total_ + 255) / 256 * 256;
     pending_.push_back({name, offset, src, size});
     total_ = offset + size;
 }
 
 void TensorBank::add_file(const std::string &name, int fd, uint64_t file_offset, size_t size) {
-    if (!storage_.empty()) fail("tensor bank " + name_ + " already materialized");
+    if (allocated_) fail("tensor bank " + name_ + " already materialized");
     size_t offset = (total_ + 255) / 256 * 256;
     pending_.push_back({name, offset, nullptr, size, fd, file_offset});
     total_ = offset + size;
 }
 
 void TensorBank::allocate() {
-    if (!storage_.empty()) return;
+    if (allocated_) return;
+    allocated_ = true;
+    if (arena_) {
+        for (auto &p : pending_) entries_[p.name] = arena_->alloc(p.size, 256);
+        return;
+    }
     // several blocks of about kBankChunk; an entry never straddles two blocks
     size_t i = 0;
     while (i < pending_.size() || storage_.empty()) {
@@ -250,12 +271,17 @@ void TensorBank::allocate() {
     }
 }
 
+void TensorBank::place_in(Arena &arena) {
+    if (allocated_) fail("tensor bank " + name_ + " already materialized");
+    arena_ = &arena;
+}
+
 void TensorBank::fill() {
     if (!pending_.empty()) materialize_parallel({this}, 1);
 }
 
 void TensorBank::materialize() {
-    if (!storage_.empty() && pending_.empty()) return;
+    if (allocated_ && pending_.empty()) return;
     materialize_parallel({this}, 1);
 }
 

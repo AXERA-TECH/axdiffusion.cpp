@@ -127,4 +127,15 @@ if(AXD_BUILD_TESTS)
     src/runtime src/components/tokenizer src/models/qwen_image21 third_party)
   target_link_libraries(qi21_host_tests PRIVATE pthread)
   add_test(NAME qi21_host_math COMMAND qi21_host_tests)
+
+  # Low-memory runtime pieces (arena, layer streaming) against a host stand-in for the NPU wrapper.
+  add_executable(lowmem_tests
+    tests/test_lowmem.cpp
+    tests/fake_npu.cpp
+    src/runtime/common.cpp
+    src/runtime/arena.cpp
+    src/runtime/layer_stream.cpp)
+  target_include_directories(lowmem_tests PRIVATE src/runtime)
+  target_link_libraries(lowmem_tests PRIVATE pthread)
+  add_test(NAME lowmem COMMAND lowmem_tests)
 endif()
