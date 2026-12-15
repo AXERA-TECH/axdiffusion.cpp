@@ -1,7 +1,13 @@
 // MiniMax-H3 video DiT: packed text/keyframe/audio/video sequence, host
-// projections and precomputed AdaLN, 50 NVFP4 blocks, dual video/audio final
+// projections and precomputed AdaLN, 50 blocks, dual video/audio final
 // head.  All geometric and sampling math lives in video_host so the x86 tests
 // exercise the same code.
+//
+// Two block implementations, chosen by what the model directory holds:
+//  - NVFP4 blocks: one fused kernel per block and sequence-length tier (dit/).
+//  - FP8 stream blocks (dit_fp8/): fixed 512-row QKV / attention / MLP / final kernels launched chunk by chunk,
+//    so one kernel set serves every sequence length up to its K/V capacity. Weights are FP8 codes with block
+//    scales and the turbo LoRA is a runtime bypass input.
 #pragma once
 
 #include <array>
@@ -22,6 +28,7 @@
 namespace axd {
 
 struct VideoDitWeights {
+    bool fp8 = false;  // FP8 stream weights (dit_fp8/), else NVFP4 (dit/)
     std::unique_ptr<TensorBank> shared, blocks;
     std::vector<float> condition_w, condition_b;
     std::vector<float> video_w, video_b;
@@ -101,17 +108,27 @@ private:
     struct Kernel {
         std::string path, what;
         int padded = 0, granule = 0, rows = 0;
+        int kv = 0;         // stream kernels: K/V workspace rows
+        bool lora = false;  // stream kernels: takes the LoRA bypass inputs
         std::unique_ptr<Model> model;
         Model &get();
     };
     struct Shape;
     struct Refiner;
+    struct StreamWs;
 
     Kernel &block_kernel(int padded, int used, bool lora);
     Kernel &final_kernel(int padded);
     Kernel &refiner_kernel(int rows, bool norm);
     Shape &shape(int padded);
     Refiner &refiner_workspace(int rows);
+    // FP8 stream blocks
+    int stream_kv(bool lora) const;  // K/V capacity in rows of the stream kernel set, or 0
+    Kernel &stream_kernel(std::vector<Kernel> &set, const char *what, bool lora, int kv);
+    StreamWs &stream_workspace(int kv, int chunks);
+    Buf run_blocks_stream(Shape &s, const vhost::Layout &layout, int padded, const std::vector<float> &t_emb, bool lora,
+                          VideoDitStepDebug *debug);
+    void run_final_stream(Shape &s, const Buf &x, int padded);
     void refine_text(const std::vector<uint16_t> &text_hidden, int text_rows, std::vector<uint16_t> &out);
     void run_step(int step, const vhost::Layout &layout, int padded, const std::vector<uint16_t> &refined,
                   const std::vector<float> &video_rows, const std::vector<float> &audio_rows,
@@ -123,6 +140,8 @@ private:
     const ModelDir &dir_;
     const VideoDitWeights &w_;
     std::vector<Kernel> blocks_, lora_blocks_, finals_, refiners_, refiner_norms_;
+    std::vector<Kernel> stream_qkv_, stream_attn_, stream_mlp_, stream_final_;
+    std::unique_ptr<StreamWs> stream_ws_;
     std::map<int, std::unique_ptr<Shape>> shapes_;
     std::map<int, std::unique_ptr<Refiner>> refiners_ws_;
     std::unique_ptr<Stream> stream_;

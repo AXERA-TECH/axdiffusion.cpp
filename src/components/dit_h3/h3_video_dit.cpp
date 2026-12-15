@@ -63,6 +63,19 @@ struct VideoDit::Shape {
     DeviceBuffer adaln_input, adaln_params, final_shift, final_scale, final_ws;
 };
 
+// Buffers of the FP8 stream blocks. One K/V workspace and one set of 512-row scratch buffers serve every chunk;
+// only the per-chunk Q buffers scale with the sequence.
+struct VideoDit::StreamWs {
+    int kv = 0, chunks = 0;
+    DeviceBuffer k_ws, v_ws, q_chunks, attn_ws, residual, ffn, attn_out;
+    DeviceBuffer positions, ctrl_i32, ctrl_u32, offsets;
+};
+
+namespace {
+constexpr int kStreamTile = 512;                                        // rows per stream launch
+constexpr size_t kStreamQ = size_t(4) * kStreamTile * 14 * kHeadDim * 2;  // one chunk's Q (and attention scratch)
+}  // namespace
+
 struct VideoDit::Refiner {
     int rows = 0;
     DeviceBuffer x[2], attention_output, residual, ffn, mlp, k_ws, v_ws, attn_ws, q_ws, normalized, bounds;
@@ -96,8 +109,27 @@ VideoDit::VideoDit(const ModelDir &dir, const VideoDitWeights &w) : dir_(dir), w
     add_entries("dit-final", finals_, false);
     add_entries("dit-refiner", refiners_, false);
     add_entries("dit-refiner-norm", refiner_norms_, false);
-    if (blocks_.empty()) fail("video model directory has no dit-block kernels");
-    if (finals_.empty()) fail("video model directory has no dit-final kernels");
+    auto add_stream = [&](const std::string &purpose, std::vector<Kernel> &out) {
+        for (auto &e : dir.entries(purpose)) {
+            Kernel k;
+            k.path = dir.file("axmodels/" + e.file);
+            k.what = purpose + ": " + e.shape;
+            k.kv = ModelDir::shape_int(e.shape, "kv ", 0);
+            k.lora = e.shape.find("lora") != std::string::npos;
+            out.push_back(std::move(k));
+        }
+    };
+    add_stream("dit-stream-qkv", stream_qkv_);
+    add_stream("dit-stream-attention", stream_attn_);
+    add_stream("dit-stream-mlp", stream_mlp_);
+    add_stream("dit-stream-final", stream_final_);
+    if (w_.fp8) {
+        if (stream_qkv_.empty() || stream_attn_.empty() || stream_mlp_.empty() || stream_final_.empty())
+            fail("video model directory has FP8 stream weights but no dit-stream-* kernels");
+    } else {
+        if (blocks_.empty()) fail("video model directory has no dit-block kernels");
+        if (finals_.empty()) fail("video model directory has no dit-final kernels");
+    }
     if (refiners_.empty() || refiner_norms_.empty()) fail("video model directory has no token refiner kernels");
     auto by_padded = [](const Kernel &a, const Kernel &b) {
         return a.padded != b.padded ? a.padded < b.padded
@@ -113,7 +145,60 @@ VideoDit::VideoDit(const ModelDir &dir, const VideoDitWeights &w) : dir_(dir), w
 
 VideoDit::~VideoDit() = default;
 
+int VideoDit::stream_kv(bool lora) const {
+    int best = 0;
+    for (auto &q : stream_qkv_) {
+        if (q.lora != lora) continue;
+        bool attn = false;
+        for (auto &a : stream_attn_) attn = attn || (a.lora == lora && a.kv == q.kv);
+        if (attn) best = std::max(best, q.kv);
+    }
+    return best;
+}
+
+VideoDit::Kernel &VideoDit::stream_kernel(std::vector<Kernel> &set, const char *what, bool lora, int kv) {
+    for (auto &k : set)
+        if (k.lora == lora && (kv == 0 || k.kv == kv)) return k;
+    fail(std::string("no ") + (lora ? "LoRA " : "") + "video DiT stream " + what + " kernel" +
+         (kv ? " with " + std::to_string(kv) + " K/V rows" : std::string()));
+}
+
+VideoDit::StreamWs &VideoDit::stream_workspace(int kv, int chunks) {
+    if (stream_ws_ && stream_ws_->kv == kv && stream_ws_->chunks >= chunks) return *stream_ws_;
+    stream_ws_.reset();
+    auto ws = std::make_unique<StreamWs>();
+    ws->kv = kv;
+    ws->chunks = chunks;
+    const size_t row = size_t(kDitHidden) * 2;
+    const size_t kvb = size_t(4) * 14 * kv * kHeadDim * 2;
+    ws->k_ws = DeviceBuffer(kvb, "video-stream-k");
+    ws->v_ws = DeviceBuffer(kvb, "video-stream-v");
+    ws->q_chunks = DeviceBuffer(size_t(chunks) * kStreamQ, "video-stream-q");
+    ws->attn_ws = DeviceBuffer(kStreamQ, "video-stream-attn-ws");
+    ws->residual = DeviceBuffer(size_t(kStreamTile) * row, "video-stream-residual");
+    ws->ffn = DeviceBuffer(size_t(kStreamTile) * kDitFfn * 2, "video-stream-ffn");
+    ws->attn_out = DeviceBuffer(size_t(kStreamTile) * row, "video-stream-attn-out");
+    ws->positions = DeviceBuffer(size_t(kStreamTile) * 8 * 4, "video-stream-positions");
+    ws->ctrl_i32 = DeviceBuffer(3 * 4, "video-stream-ctrl-i32");
+    ws->ctrl_u32 = DeviceBuffer(2 * 4, "video-stream-ctrl-u32");
+    ws->offsets = DeviceBuffer(size_t(chunks) * 4, "video-stream-offsets");
+    // every chunk uses the same local positions 0..511 on all lanes
+    std::vector<int32_t> ids(size_t(kStreamTile) * 8);
+    for (int i = 0; i < kStreamTile; ++i)
+        for (int j = 0; j < 8; ++j) ids[size_t(i) * 8 + j] = i;
+    ws->positions.buf().upload(ids.data(), ids.size() * 4);
+    std::vector<uint32_t> off(static_cast<size_t>(chunks));
+    for (int c = 0; c < chunks; ++c) off[size_t(c)] = uint32_t(c) * kStreamTile;
+    ws->offsets.buf().upload(off.data(), off.size() * 4);
+    stream_ws_ = std::move(ws);
+    return *stream_ws_;
+}
+
 int VideoDit::pick_padded(int used, bool lora) const {
+    if (w_.fp8) {  // the stream kernels take any length: the buffers are just rounded up to whole chunks
+        const int padded = (used + kStreamTile - 1) / kStreamTile * kStreamTile;
+        return padded <= stream_kv(lora) ? padded : 0;
+    }
     const auto &kernels = lora ? lora_blocks_ : blocks_;
     std::vector<vhost::VideoTier> tiers;
     tiers.reserve(kernels.size());
@@ -123,6 +208,7 @@ int VideoDit::pick_padded(int used, bool lora) const {
 
 int VideoDit::max_text_rows(const vhost::Geometry &g, int cond_frames, bool lora) const {
     const int target = cond_frames * g.frame_rows + g.audio_rows + g.video_rows;
+    if (w_.fp8) return std::max(0, stream_kv(lora) - target);
     int best = 0;
     for (auto &k : (lora ? lora_blocks_ : blocks_)) best = std::max(best, k.padded - target);
     return best;
@@ -133,6 +219,7 @@ int VideoDit::max_text_rows(const vhost::Geometry &g, const std::vector<std::arr
     int reference_rows = 0;
     for (auto hw : reference_latent_hw) reference_rows += (hw[0] / 2) * (hw[1] / 2);
     const int target = reference_rows + g.audio_rows + g.video_rows;
+    if (w_.fp8) return std::max(0, stream_kv(lora) - target);
     int best = 0;
     for (auto &k : (lora ? lora_blocks_ : blocks_)) best = std::max(best, k.padded - target);
     return best;
@@ -168,14 +255,16 @@ VideoDit::Shape &VideoDit::shape(int padded) {
     const size_t kv = size_t(4) * 14 * padded * kHeadDim * 2;
     s->x[0] = DeviceBuffer(size_t(padded) * row, "video-x0");
     s->x[1] = DeviceBuffer(size_t(padded) * row, "video-x1");
-    s->attention_output = DeviceBuffer(size_t(padded) * row, "video-attn-out");
-    s->residual = DeviceBuffer(size_t(padded) * row, "video-residual");
-    s->ffn = DeviceBuffer(size_t(padded) * kDitFfn * 2, "video-ffn");
-    s->mlp_ws = DeviceBuffer(size_t(padded) * row, "video-mlp");
-    s->k_ws = DeviceBuffer(kv, "video-k");
-    s->v_ws = DeviceBuffer(kv, "video-v");
-    s->attn_ws = DeviceBuffer(kv, "video-attn-ws");
-    s->q_ws = DeviceBuffer(kv, "video-q");
+    if (!w_.fp8) {  // the FP8 stream blocks have their own, sequence-independent workspaces
+        s->attention_output = DeviceBuffer(size_t(padded) * row, "video-attn-out");
+        s->residual = DeviceBuffer(size_t(padded) * row, "video-residual");
+        s->ffn = DeviceBuffer(size_t(padded) * kDitFfn * 2, "video-ffn");
+        s->mlp_ws = DeviceBuffer(size_t(padded) * row, "video-mlp");
+        s->k_ws = DeviceBuffer(kv, "video-k");
+        s->v_ws = DeviceBuffer(kv, "video-v");
+        s->attn_ws = DeviceBuffer(kv, "video-attn-ws");
+        s->q_ws = DeviceBuffer(kv, "video-q");
+    }
     s->video = DeviceBuffer(size_t(padded) * kPatchDim * 2, "video-v-out");
     s->audio = DeviceBuffer(size_t(padded) * vhost::kAudioPatchDim * 2, "video-a-out");
     s->video_velocity = DeviceBuffer(size_t(padded) * kPatchDim * 2, "video-v-vel");
@@ -530,7 +619,8 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
     const double t_blocks = now_s();
     AXD_LOG("video step %d host prepare: %.2f s", step + 1, t_blocks - t_step);
     Buf cur = s.x[0], next = s.x[1];
-    for (int layer = 0; layer < kDitLayers; ++layer) {
+    if (w_.fp8) cur = run_blocks_stream(s, layout, padded, t_emb, lora, debug);
+    for (int layer = 0; layer < (w_.fp8 ? 0 : kDitLayers); ++layer) {
         const std::string p = "b" + std::to_string(layer) + ".";
         // resident: the block's tensors live in the bank; low memory: in the slot the streamer hands out
         const Buf slot = w_.stream ? w_.stream->acquire(layer) : Buf();
@@ -634,7 +724,8 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
     s.final_scale.buf().upload(fad.data() + size_t(3) * kDitHidden,
                                size_t(3) * kDitHidden * 2);
     auto &fb = *w_.shared;
-    final_kernel(padded).get().run(
+    if (w_.fp8) run_final_stream(s, cur, padded);
+    else final_kernel(padded).get().run(
         {{"x", cur},
          {"inverse_indices", s.inverse},
          {"adaln_input", s.adaln_input},
@@ -677,6 +768,142 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
     (void)row;
 }
 
+// The 50 FP8 stream blocks of one step. Launch plan as in the reference host code: per block, QKV for every
+// 512-row chunk (fills the chunk's Q buffer and its slice of the K/V workspace), then attention + MLP per chunk.
+// The sequence is one segment; rows past `used` in the last chunk are filler (x = 1, index 0, zero RoPE) that the
+// attention kernel masks by valid_len and whose outputs are never read.
+Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padded, const std::vector<float> &t_emb,
+                                bool lora, VideoDitStepDebug *debug) {
+    const int used = layout.used;
+    const int chunks = (used + kStreamTile - 1) / kStreamTile;
+    if (chunks * kStreamTile != padded) fail("video stream DiT: buffers are not whole chunks");
+    const int kv = stream_kv(lora);
+    if (chunks * kStreamTile > kv) fail("video stream DiT: " + std::to_string(used) + " rows exceed the K/V capacity");
+    auto &ws = stream_workspace(kv, chunks);
+    Model &qkv = stream_kernel(stream_qkv_, "QKV", lora, kv).get();
+    Model &attn = stream_kernel(stream_attn_, "attention", lora, kv).get();
+    Model &mlp = stream_kernel(stream_mlp_, "MLP", lora, 0).get();
+    if (!stream_) stream_ = std::make_unique<Stream>();
+
+    const size_t row = size_t(kDitHidden) * 2;
+    const size_t tile = size_t(kStreamTile) * row;
+    const int32_t range_stop = (chunks - 1) * kStreamTile;
+    const int32_t ci[3] = {range_stop, kStreamTile, used};
+    const uint32_t cu[2] = {0, uint32_t(range_stop)};
+    ws.ctrl_i32.buf().upload(ci, sizeof(ci));
+    ws.ctrl_u32.buf().upload(cu, sizeof(cu));
+    const Buf I = ws.ctrl_i32.buf(), U = ws.ctrl_u32.buf();
+
+    // filler rows of the last chunk
+    const std::vector<uint16_t> ones(size_t(padded - used) * kDitHidden, f32_to_bf16(1.0f));
+    auto fill_tail = [&](const Buf &x) {
+        if (!ones.empty()) x.upload(ones.data(), ones.size() * 2, size_t(used) * row);
+    };
+
+    Buf cur = s.x[0], next = s.x[1];
+    fill_tail(cur);
+    const size_t slot_bytes = size_t(kAdalnSlots) * kDitHidden * 2;
+    auto P = [&](int p) { return s.adaln_params.buf().view(size_t(p) * slot_bytes, slot_bytes); };
+    for (int layer = 0; layer < kDitLayers; ++layer) {
+        const Buf slot = w_.stream ? w_.stream->acquire(layer) : Buf();
+        auto T = [&](const std::string &name) {
+            if (!w_.stream) return w_.blocks->get("b" + std::to_string(layer) + "." + name);
+            const auto &index = w_.block_index[size_t(layer)];
+            auto it = index.find(name);
+            if (it == index.end()) fail("tensor '" + name + "' not found in the streamed block");
+            return slot.view(it->second.offset, it->second.size);
+        };
+        std::vector<uint16_t> ad = vhost::block_adaln(w_.adaln_w[layer], w_.adaln_b[layer], t_emb, 1, 3);
+        // vhost::block_adaln is [3 timesteps, 18*H], row order tag*6+param.
+        std::vector<uint16_t> params(size_t(6) * kAdalnSlots * kDitHidden, 0);
+        for (int q = 0; q < 3; ++q)
+            for (int tag = 0; tag < 3; ++tag)
+                for (int pp = 0; pp < 6; ++pp)
+                    std::memcpy(&params[((size_t(pp) * kAdalnSlots + q * 3 + tag) * kDitHidden)],
+                                &ad[(size_t(q) * 18 + tag * 6 + pp) * kDitHidden], size_t(kDitHidden) * 2);
+        s.adaln_params.buf().upload(params.data(), params.size() * 2);
+        if (debug && layer == 0) debug->block0_params = params;
+
+        auto x_chunk = [&](const Buf &x, int c) { return x.view(size_t(c) * tile, tile); };
+        auto idx_chunk = [&](int c) { return s.combined.buf().view(size_t(c) * kStreamTile * 4, size_t(kStreamTile) * 4); };
+        auto q_chunk = [&](int c) { return ws.q_chunks.buf().view(size_t(c) * kStreamQ, kStreamQ); };
+
+        Bindings q = {{"norm1_weight", T("norm1")},   {"shift_msa", P(0)},
+                      {"scale_msa", P(1)},            {"qkv_weight", T("qkv.codes")},
+                      {"q_norm_weight", T("q_norm")}, {"k_norm_weight", T("k_norm")},
+                      {"position_ids", ws.positions}, {"qkv_scale", T("qkv.scales")}};
+        if (lora) {
+            q["qkv_lora_a"] = T("qkv.lora_A");
+            q["qkv_lora_b"] = T("qkv.lora_B");
+        }
+        for (int c = 0; c < chunks; ++c) {
+            q["x"] = x_chunk(cur, c);
+            q["combined_indices"] = idx_chunk(c);
+            q["rope_cache"] = s.rope.buf().view(size_t(c) * kStreamTile * 96 * 2, size_t(kStreamTile) * 96 * 2);
+            q["chunk_offset"] = ws.offsets.buf().view(size_t(c) * 4, 4);
+            qkv.submit(*stream_, q, {{"q_workspace", q_chunk(c)}, {"k_workspace", ws.k_ws}, {"v_workspace", ws.v_ws}});
+        }
+
+        Bindings a = {{"k_workspace", ws.k_ws},      {"v_workspace", ws.v_ws},     {"range_stop", I.view(0, 4)},
+                      {"range_step", I.view(4, 4)},  {"valid_len", I.view(8, 4)},  {"segment_offset", U.view(0, 4)},
+                      {"tail_offset", U.view(4, 4)}, {"gate_msa", P(2)},           {"out_weight", T("out.codes")},
+                      {"out_scale", T("out.scales")}};
+        Bindings m = {{"residual_workspace", ws.residual}, {"norm2_weight", T("norm2")},
+                      {"shift_mlp", P(3)},                 {"scale_mlp", P(4)},
+                      {"gate_mlp", P(5)},                  {"fc1_weight", T("fc1.codes")},
+                      {"fc2_weight", T("fc2.codes")},      {"fc1_scale", T("fc1.scales")},
+                      {"fc2_scale", T("fc2.scales")}};
+        if (lora) {
+            a["out_lora_a"] = T("out.lora_A");
+            a["out_lora_b"] = T("out.lora_B");
+            m["fc1_lora_a"] = T("fc1.lora_A");
+            m["fc1_lora_b"] = T("fc1.lora_B");
+            m["fc2_lora_a"] = T("fc2.lora_A");
+            m["fc2_lora_b"] = T("fc2.lora_B");
+        }
+        for (int c = 0; c < chunks; ++c) {
+            a["q_chunk"] = q_chunk(c);
+            a["x"] = x_chunk(cur, c);
+            a["combined_indices"] = idx_chunk(c);
+            attn.submit(*stream_, a, {{"attention_workspace", ws.attn_ws},
+                                      {"residual_workspace", ws.residual},
+                                      {"attention_output", ws.attn_out}});
+            m["combined_indices"] = idx_chunk(c);
+            mlp.submit(*stream_, m, {{"ffn_workspace", ws.ffn}, {"output", x_chunk(next, c)}});
+        }
+        stream_->sync();  // the queued launches read this block's weights and the adaln upload buffer
+        if (w_.stream) w_.stream->release(layer);
+        std::swap(cur, next);
+        fill_tail(cur);
+        if (debug && (layer == 0 || layer == kDitLayers - 1)) {
+            auto &dst = layer == 0 ? debug->block0 : debug->block49;
+            dst.resize(size_t(padded) * kDitHidden);
+            cur.download(dst.data(), dst.size() * 2);
+        }
+    }
+    return cur;
+}
+
+void VideoDit::run_final_stream(Shape &s, const Buf &x, int padded) {
+    Model &fin = stream_kernel(stream_final_, "final", false, 0).get();
+    auto &fb = *w_.shared;
+    const size_t tile = size_t(kStreamTile) * kDitHidden * 2;
+    Bindings in = {{"norm_weight", fb.get("final.norm")},        {"shift", s.final_shift},
+                   {"scale", s.final_scale},                     {"video_weight", fb.get("final.video_out.w")},
+                   {"video_bias", fb.get("final.video_out.b")},  {"audio_weight", fb.get("final.audio_out.w")},
+                   {"audio_bias", fb.get("final.audio_out.b")}};
+    for (int c = 0; c < padded / kStreamTile; ++c) {
+        in["x"] = x.view(size_t(c) * tile, tile);
+        in["inverse_indices"] = s.inverse.buf().view(size_t(c) * kStreamTile * 4, size_t(kStreamTile) * 4);
+        fin.submit(*stream_, in,
+                   {{"video_output", s.video.buf().view(size_t(c) * kStreamTile * kPatchDim * 2,
+                                                        size_t(kStreamTile) * kPatchDim * 2)},
+                    {"audio_output", s.audio.buf().view(size_t(c) * kStreamTile * vhost::kAudioPatchDim * 2,
+                                                        size_t(kStreamTile) * vhost::kAudioPatchDim * 2)}});
+    }
+    stream_->sync();
+}
+
 size_t VideoDitWeights::stream_bytes() const {
     size_t slot = 0;
     for (auto &layer : block_layers)
@@ -703,7 +930,9 @@ std::unique_ptr<VideoDitWeights> load_video_dit_weights(const ModelDir &dir, boo
         banks.push_back(&bank);
     };
 
-    files.push_back(std::make_unique<SafeTensors>(dir.file("dit/shared.safetensors")));
+    // dit_fp8/ is the reference FP8 pack as it is (safetensors files named .pt, block files not zero-padded)
+    w->fp8 = dir.exists("dit_fp8/shared.pt");
+    files.push_back(std::make_unique<SafeTensors>(dir.file(w->fp8 ? "dit_fp8/shared.pt" : "dit/shared.safetensors")));
     auto &shared = *files.back();
     shared.read_all({"condition_proj.", "video_patch_proj.", "audio_patch_proj.", "adaln_t_table", "rope.inv_freq"});
     w->shared = std::make_unique<TensorBank>("video-dit-shared");
@@ -734,7 +963,8 @@ std::unique_ptr<VideoDitWeights> load_video_dit_weights(const ModelDir &dir, boo
     }
     for (int i = 0; i < kDitLayers; ++i) {
         char rel[64];
-        std::snprintf(rel, sizeof(rel), "dit/blocks/block%02d.safetensors", i);
+        if (w->fp8) std::snprintf(rel, sizeof(rel), "dit_fp8/blocks/block%d.pt", i);
+        else std::snprintf(rel, sizeof(rel), "dit/blocks/block%02d.safetensors", i);
         files.push_back(std::make_unique<SafeTensors>(dir.file(rel)));
         auto &st = *files.back();
         size_t slot_end = 0;
