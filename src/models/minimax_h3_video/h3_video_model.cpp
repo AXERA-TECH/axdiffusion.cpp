@@ -562,7 +562,8 @@ public:
             progress("refine", 0, 3);
             PhaseScope refine = refine_phase(r);
             LtxRefiner::Timing rt;
-            ltx = refiner_->run(ltx, ltx_t, g.latent_h, g.latent_w, req.seed, rt, &progress, "refine");
+            // a video that starts from a given image keeps its first latent frame as the refiner's clean condition
+            ltx = refiner_->run(ltx, ltx_t, g.latent_h, g.latent_w, req.seed, cond_frames > 0, rt, &progress, "refine");
             refine.end();
             r.seconds["refine"] = rt.steps;
             r.metrics["refine_prepare_s"] = rt.prepare;

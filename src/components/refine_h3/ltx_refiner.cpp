@@ -260,6 +260,7 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
                        Buf &x, Buf &y) {
     State &s = *s_;
     const int64_t N = s.n, P = s.prefix, cap = s.cap;
+    const char *mode = P ? "clean" : "plain";  // which of the two kernel sets: with or without a clean prefix
     auto &idx = w_.index[size_t(index)];
     auto wt = [&](const std::string &name) {
         auto &r = idx.at(name);
@@ -296,7 +297,7 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
         q_mod(N, ada);
         trace("q_full", s.q);
         trace("mod_full", s.mod);
-        q_mod(P, clean);  // the clean prefix is modulated for timestep 0
+        if (P) q_mod(P, clean);  // the clean prefix is modulated for timestep 0
         trace("q", s.q);
         trace("mod", s.mod);
         k_.call("ltx-kv",
@@ -326,7 +327,7 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
         };
         out(N, ada);
         trace("sa_full", y);
-        out(P, clean);
+        if (P) out(P, clean);
     } else {
         k_.call("ltx-qkv-sol",
                 {{"x", rows(x, N, kD), {N, kD}}, {"scale", ada.row(kScaleSa), vec}, {"shift", ada.row(kShiftSa), vec},
@@ -339,9 +340,10 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
                  {"cos_pe", s.cos, {N, kHeads, kHeadDim / 2}}, {"sin_pe", s.sin, {N, kHeads, kHeadDim / 2}},
                  {"block_lengths", s.lens, {cap}}, {"q_scale", wt(a1 + "to_q.weight_scale"), sc},
                  {"k_scale", wt(a1 + "to_k.weight_scale"), sc}, {"v_scale", wt(a1 + "to_v.weight_scale"), sc},
-                 {"clean_scale", clean.row(kScaleSa), vec}, {"clean_shift", clean.row(kShiftSa), vec}},
+                 {"clean_scale", clean.row(kScaleSa), vec, true}, {"clean_shift", clean.row(kShiftSa), vec, true}},
                 std::vector<ShapeKernels::Out>{{"q_blks", s.qb}, {"k_blks", s.kb}, {"v_blks", s.vb}, {"qbar", s.qbar},
-                                               {"kc", s.kc}, {"vc", s.vc}, {"gate_logits_out", s.glog}});
+                                               {"kc", s.kc}, {"vc", s.vc}, {"gate_logits_out", s.glog}},
+                mode);
         k_.call("ltx-sol-thresh", {{"qbar", s.qbar, sums}, {"kc", s.kc, sums}, {"valid_blocks_t", s.nblk, {1}}},
                 std::vector<ShapeKernels::Out>{{"threshold_out", s.thr}}, tau);
         trace("qb", s.qb);
@@ -361,8 +363,8 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
                 {{"attn_out", rows(s.ob, N, kD), {N, kHeads, kHeadDim}}, {"residual_x", rows(x, N, kD), {N, kD}},
                  {"out_weight", wt(a1 + "to_out.0.weight"), sq4}, {"out_bias", wt(a1 + "to_out.0.bias"), dv},
                  {"gate", ada.row(kGateSa), vec}, {"gate_logits", s.glog, {N, kHeads}},
-                 {"out_scale", wt(a1 + "to_out.0.weight_scale"), sc}, {"clean_gate", clean.row(kGateSa), vec}},
-                rows(y, N, kD), "x_out");
+                 {"out_scale", wt(a1 + "to_out.0.weight_scale"), sc}, {"clean_gate", clean.row(kGateSa), vec, true}},
+                rows(y, N, kD), "x_out", mode);
     }
     std::swap(x, y);
     trace("sa", x);
@@ -376,8 +378,8 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
              {"gate_logits_weight", wt(a2 + "to_gate_logits.weight"), {kHeads, kD}},
              {"gate_logits_bias", wt(a2 + "to_gate_logits.bias"), {kHeads}}, {"cos_pe", none, one3}, {"sin_pe", none, one3},
              {"sq_workspace", s.sq, {4, N, 1}}, {"q_scale", wt(a2 + "to_q.weight_scale"), sc},
-             {"clean_scale", clean.row(kScaleCa), vec}, {"clean_shift", clean.row(kShiftCa), vec}},
-            std::vector<ShapeKernels::Out>{{"q_out", rows(s.q, N, kD)}, {"gate_logits_out", s.glog}});
+             {"clean_scale", clean.row(kScaleCa), vec, true}, {"clean_shift", clean.row(kShiftCa), vec, true}},
+            std::vector<ShapeKernels::Out>{{"q_out", rows(s.q, N, kD)}, {"gate_logits_out", s.glog}}, mode);
     trace("ca_q", s.q);
     trace("ca_glog", s.glog);
     k_.call("ltx-kv",
@@ -400,8 +402,8 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
             {{"attn_out", rows(s.attn, N, kD), {N, kHeads, kHeadDim}}, {"residual_x", rows(x, N, kD), {N, kD}},
              {"out_weight", wt(a2 + "to_out.0.weight"), sq4}, {"out_bias", wt(a2 + "to_out.0.bias"), dv},
              {"gate", ada.row(kGateCa), vec}, {"gate_logits", s.glog, {N, kHeads}},
-             {"out_scale", wt(a2 + "to_out.0.weight_scale"), sc}, {"clean_gate", clean.row(kGateCa), vec}},
-            rows(y, N, kD), "x_out");
+             {"out_scale", wt(a2 + "to_out.0.weight_scale"), sc}, {"clean_gate", clean.row(kGateCa), vec, true}},
+            rows(y, N, kD), "x_out", mode);
     std::swap(x, y);
     trace("ca", x);
 
@@ -412,15 +414,15 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
              {"fc2_weight", wt("ff.net.2.weight"), {kD, kFf}}, {"fc2_bias", none, {1}},
              {"fc1_scale", wt("ff.net.0.proj.weight_scale"), {kFf / 128, kD / 128}},
              {"fc2_scale", wt("ff.net.2.weight_scale"), {kD / 128, kFf / 128}},
-             {"clean_scale", clean.row(kScaleFf), vec}, {"clean_shift", clean.row(kShiftFf), vec},
-             {"clean_gate", clean.row(kGateFf), vec}},
-            rows(y, N, kD));
+             {"clean_scale", clean.row(kScaleFf), vec, true}, {"clean_shift", clean.row(kShiftFf), vec, true},
+             {"clean_gate", clean.row(kGateFf), vec, true}},
+            rows(y, N, kD), "output", mode);
     std::swap(x, y);
 }
 
-std::vector<float> LtxRefiner::run(const std::vector<float> &latent, int T, int H, int W, uint64_t seed, Timing &timing,
-                                   Progress *progress, const char *stage) {
-    const int64_t N = int64_t(T) * H * W, P = int64_t(H) * W;
+std::vector<float> LtxRefiner::run(const std::vector<float> &latent, int T, int H, int W, uint64_t seed, bool keep_first_frame,
+                                   Timing &timing, Progress *progress, const char *stage) {
+    const int64_t N = int64_t(T) * H * W, P = keep_first_frame ? int64_t(H) * W : 0;
     if (latent.size() != size_t(kC) * N) fail("ltx refiner: latent has the wrong size");
     if (!w_.stream) fail("ltx refiner: the block stream was not started");
     double t0 = now_s();
@@ -500,7 +502,7 @@ std::vector<float> LtxRefiner::run(const std::vector<float> &latent, int T, int 
                 {{"x", x.view(0, size_t(N) * kD * 2), {N, kD}}, {"scale", fr(1), vec}, {"shift", fr(0), vec},
                  {"clean_scale", fr(3), vec}, {"clean_shift", fr(2), vec},
                  {"weight", w_.shared->get("proj_out.weight"), {kC, kD}}, {"bias", w_.shared->get("proj_out.bias"), {kC}}},
-                s.vout);
+                s.vout, "output", P ? "clean" : "plain");
         s.vout.buf().download(host.data(), host.size() * 2);
         if (!debug_dump_dir().empty()) {
             char name[64];

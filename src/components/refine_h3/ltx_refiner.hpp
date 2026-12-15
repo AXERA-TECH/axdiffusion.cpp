@@ -51,10 +51,11 @@ public:
     };
     LtxRefiner(const ModelDir &dir, LtxRefinerWeights &w);
     ~LtxRefiner();
-    // latent: LTX-normalized [128,T,H,W] from the adapter; returns the refined latent in the same layout. Frame 0
-    // is kept as given (it conditions the others). The block stream of `w` must have been started by the caller.
-    std::vector<float> run(const std::vector<float> &latent, int T, int H, int W, uint64_t seed, Timing &timing,
-                           Progress *progress = nullptr, const char *stage = "refine");
+    // latent: LTX-normalized [128,T,H,W] from the adapter; returns the refined latent in the same layout. With
+    // keep_first_frame, frame 0 is kept as given and conditions the others (an image-conditioned video whose first
+    // frame is already final); otherwise every frame is refined. The block stream of `w` must have been started.
+    std::vector<float> run(const std::vector<float> &latent, int T, int H, int W, uint64_t seed, bool keep_first_frame,
+                           Timing &timing, Progress *progress = nullptr, const char *stage = "refine");
 
 private:
     struct Ada;

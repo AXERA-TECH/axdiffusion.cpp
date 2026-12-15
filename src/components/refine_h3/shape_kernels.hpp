@@ -24,8 +24,9 @@ public:
     ShapeKernels(const ModelDir &dir, const std::vector<const char *> &purposes, const char *what);
     ~ShapeKernels();
     using Out = std::pair<const char *, Buf>;
-    void call(const char *purpose, const std::vector<In> &in, const Buf &out, const char *out_name = "output") {
-        call(purpose, in, std::vector<Out>{{out_name, out}});
+    void call(const char *purpose, const std::vector<In> &in, const Buf &out, const char *out_name = "output",
+              const char *tag = nullptr) {
+        call(purpose, in, std::vector<Out>{{out_name, out}}, tag);
     }
     // tag: kernels of one purpose with identical shapes are told apart by a word in the manifest shape string
     void call(const char *purpose, const std::vector<In> &in, const std::vector<Out> &out, const char *tag = nullptr);
