@@ -134,6 +134,7 @@ if(AXD_BUILD_TESTS)
     tests/fake_npu.cpp
     src/runtime/common.cpp
     src/runtime/arena.cpp
+    src/runtime/direct_io.cpp
     src/runtime/layer_stream.cpp)
   target_include_directories(lowmem_tests PRIVATE src/runtime)
   target_link_libraries(lowmem_tests PRIVATE pthread)

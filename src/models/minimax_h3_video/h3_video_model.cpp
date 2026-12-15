@@ -310,14 +310,14 @@ public:
         phase("audio VAE weights");
         if (low_memory_) {
             // One arena, as large as the largest phase; the phases of a request use it in turn.
-            const size_t text = text_w_->bytes();
+            const size_t text = text_w_->embed_bank->bytes() + text_w_->stream_bytes();
             const size_t dit = dit_w_->shared->bytes() + dit_w_->stream_bytes();
             const size_t decode = sol_w_->bank->bytes() + audio_w_->bank->bytes();
             const size_t need = std::max({text, dit, decode});
             // room for alignment and for the ends of slabs that the next tensor does not fit into
             const size_t bytes = (need + need / 16 + (size_t(256) << 20) + 4095) / 4096 * 4096;
             arena_ = std::make_unique<Arena>("weights", bytes, size_t(2) << 30);
-            for (auto *b : text_w_->banks()) b->place_in(*arena_);
+            text_w_->embed_bank->place_in(*arena_);
             dit_w_->shared->place_in(*arena_);
             sol_w_->bank->place_in(*arena_);
             audio_w_->bank->place_in(*arena_);
@@ -997,7 +997,16 @@ private:
 
     PhaseScope text_phase(Result &r) {
         if (!low_memory_) return {};
-        return PhaseScope(this, "text", r, [this] { text_w_->load(); }, [this] { text_w_->unload(); });
+        return PhaseScope(
+            this, "text", r,
+            [this] {
+                text_w_->embed_bank->materialize();
+                text_w_->begin_stream(*arena_);
+            },
+            [this] {
+                text_w_->end_stream();
+                text_w_->embed_bank->unload();
+            });
     }
     PhaseScope dit_phase(Result &r) {
         if (!low_memory_) return {};

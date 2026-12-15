@@ -4,9 +4,12 @@
 
 #include <array>
 #include <cstdint>
+#include <map>
+#include <string>
 #include <memory>
 #include <vector>
 
+#include "layer_stream.hpp"
 #include "model_dir.hpp"
 #include "npu.hpp"
 #include "safetensors.hpp"
@@ -22,14 +25,21 @@ constexpr int kTextPages = 32;       // paged kernels: KV cache capacity (8192 t
 struct TextWeights {
     std::unique_ptr<TensorBank> embed_bank;           // "weight": [vocab,5120] bf16
     std::vector<std::unique_ptr<TensorBank>> layers;  // kernel input name -> buffer
-    // Low-memory serving: the banks are placed in an arena and loaded per request with load()/unload().
-    std::vector<std::unique_ptr<SafeTensors>> files;  // kept open for reloads
-    std::vector<TensorBank *> banks() const;
-    size_t bytes() const;
-    void load();
-    void unload();
+    // Low-memory serving: `layers` stays empty. The embedding is placed in an arena and loaded per request, and
+    // the 50 layer files are streamed through two arena slots while the encoder runs.
+    std::vector<std::unique_ptr<SafeTensors>> files;  // kept open for reloads and streaming
+    struct Range {
+        size_t offset = 0, size = 0;  // inside the slot
+    };
+    std::vector<LayerStreamer::Layer> layer_ranges;          // file ranges of each layer
+    std::vector<std::map<std::string, Range>> layer_index;   // kernel input name -> place in the slot
+    std::unique_ptr<LayerStreamer> stream;                    // exists between begin_stream() and end_stream()
+    size_t stream_bytes() const;                              // arena bytes begin_stream() takes
+    void begin_stream(Arena &arena, unsigned io_threads = 6);
+    void end_stream();
 };
-// deferred: the weights are only described. The caller places banks() in an arena and calls load().
+// deferred: the weights are only described. The caller places embed_bank in an arena and materializes it; the
+// layers are read by the streamer.
 std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir, bool deferred = false);
 
 // Vision features injected into the text stream (Qwen3-VL image tokens): rows are global token indices in

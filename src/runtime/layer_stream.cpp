@@ -1,5 +1,7 @@
 #include "layer_stream.hpp"
 
+#include "direct_io.hpp"
+
 #include <algorithm>
 #include <atomic>
 
@@ -8,7 +10,7 @@
 namespace axd {
 
 namespace {
-constexpr size_t kJob = 16u << 20;
+constexpr size_t kJob = kDirectChunk;
 }
 
 LayerStreamer::LayerStreamer(Arena &arena, std::vector<Layer> layers, unsigned io_threads)

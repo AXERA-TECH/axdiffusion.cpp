@@ -15,6 +15,7 @@
 #include "axcl.h"
 #include "arena.hpp"
 #include "common.hpp"
+#include "direct_io.hpp"
 
 namespace axd {
 
@@ -164,19 +165,7 @@ size_t device_max_block() { return 0; }
 
 void device_read_file(const Buf &dst, int fd, uint64_t offset, size_t n) {
     if (n > dst.size) fail("device_read_file: range larger than the device buffer");
-    thread_local std::vector<uint8_t> bounce;
-    bounce.resize(std::min(n, kCopyChunk));
-    for (size_t done = 0; done < n;) {
-        const size_t step = std::min(kCopyChunk, n - done);
-        for (size_t got = 0; got < step;) {
-            ssize_t r = ::pread(fd, bounce.data() + got, step - got, off_t(offset + done + got));
-            if (r <= 0) fail("weight file read failed: errno " + std::to_string(errno));
-            got += size_t(r);
-        }
-        dst.upload(bounce.data(), step, done);
-        done += step;
-    }
-    drop_cache(fd, offset, n);
+    read_file_direct(fd, offset, n, [&](const uint8_t *data, size_t done, size_t len) { dst.upload(data, len, done); });
 }
 
 // ---------------------------------------------------------------- TensorBank
@@ -237,7 +226,7 @@ void materialize_parallel(const std::vector<TensorBank *> &banks, unsigned threa
         uint64_t file_offset;
         size_t n;
     };
-    constexpr size_t kJob = 16u << 20;  // one pread + one H2D copy
+    constexpr size_t kJob = kDirectChunk;  // one direct read + one H2D copy
     std::vector<Job> jobs;
     for (auto *b : banks) {
         b->allocate();
@@ -257,21 +246,13 @@ void materialize_parallel(const std::vector<TensorBank *> &banks, unsigned threa
     auto worker = [&] {
         try {
             Runtime::bind_current_thread();
-            std::vector<uint8_t> buf;
             for (size_t i; (i = next++) < jobs.size();) {
                 const Job &j = jobs[i];
                 if (j.src) {
                     j.dst.upload(j.src, j.n);
                     continue;
                 }
-                buf.resize(kJob);
-                for (size_t done = 0; done < j.n;) {
-                    ssize_t r = ::pread(j.fd, buf.data() + done, j.n - done, off_t(j.file_offset + done));
-                    if (r <= 0) fail("weight file read failed: fd " + std::to_string(j.fd) + " off " + std::to_string(j.file_offset + done) + " n " + std::to_string(j.n - done) + " r " + std::to_string(r) + " errno " + std::to_string(errno));
-                    done += size_t(r);
-                }
-                drop_cache(j.fd, j.file_offset, j.n);
-                j.dst.upload(buf.data(), j.n);
+                device_read_file(j.dst, j.fd, j.file_offset, j.n);
             }
         } catch (const std::exception &e) {
             std::lock_guard<std::mutex> lk(error_mu);

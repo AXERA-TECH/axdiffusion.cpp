@@ -145,8 +145,30 @@ std::vector<uint16_t> TextEncoder::encode(const std::vector<int32_t> &ids,
                                   "q_norm_w", "k_norm_w", "w_o", "w_scale_o", "w_scale2_o", "w_zeropoint_o"};
     static const char *kMlp[] = {"w_norm", "w1", "w_scale1", "w_scale2_1", "w2", "w_scale2", "w_scale2_2", "w3",
                                  "w_scale3", "w_scale2_3", "w_zp_scale1", "w_zp_scale2", "w_zp_scale3", "input_permutation"};
-    for (int l = 0; l < int(w_.layers.size()); ++l) {
-        const auto &layer = *w_.layers[l];
+    // low memory: one pass over the layers, read ahead from disk
+    struct StreamPass {
+        LayerStreamer *s;
+        ~StreamPass() {
+            if (s) s->finish();
+        }
+    } stream_pass{w_.stream.get()};
+    if (w_.stream) w_.stream->start(1);
+    const int layers = w_.stream ? int(w_.layer_ranges.size()) : int(w_.layers.size());
+    for (int l = 0; l < layers; ++l) {
+        // resident: the layer's tensors live in its bank; low memory: in the slot the streamer hands out
+        const Buf slot = w_.stream ? w_.stream->acquire(l) : Buf();
+        struct LayerTensors {
+            const TextWeights &w;
+            const Buf &slot;
+            int l;
+            Buf get(const std::string &name) const {
+                if (!w.stream) return w.layers[size_t(l)]->get(name);
+                const auto &index = w.layer_index[size_t(l)];
+                auto it = index.find(name);
+                if (it == index.end()) fail("tensor '" + name + "' not found in the streamed text layer");
+                return slot.view(it->second.offset, it->second.size);
+            }
+        } layer{w_, slot, l};
         Bindings a = {{"cos", cos_}, {"sin", sin_}, {"paged_kv_cache", kv_cache_}, {"indices", indices_},
                       {"kv_write_page_cursor", zero_}};
         for (const char *k : kAttn) a[k] = layer.get(k);
@@ -168,6 +190,10 @@ std::vector<uint16_t> TextEncoder::encode(const std::vector<int32_t> &ids,
             m["x"] = pages_attn_;
             mlp_->submit(*stream_, m, {{"output", page_x(p)}});
         }
+        if (w_.stream) {
+            stream_->sync();  // the queued launches still read the slot
+            w_.stream->release(l);
+        }
     }
     stream_->sync();
     std::vector<uint16_t> hidden(size_t(n) * kTextDim);
@@ -175,23 +201,19 @@ std::vector<uint16_t> TextEncoder::encode(const std::vector<int32_t> &ids,
     return hidden;
 }
 
-std::vector<TensorBank *> TextWeights::banks() const {
-    std::vector<TensorBank *> v = {embed_bank.get()};
-    for (auto &l : layers) v.push_back(l.get());
-    return v;
+size_t TextWeights::stream_bytes() const {
+    size_t slot = 0;
+    for (auto &layer : layer_ranges)
+        for (auto &r : layer) slot = std::max(slot, r.slot_offset + r.size);
+    return 2 * ((slot + 4095) / 4096 * 4096);
 }
 
-size_t TextWeights::bytes() const {
-    size_t n = 0;
-    for (auto *b : banks()) n += b->bytes();
-    return n;
+void TextWeights::begin_stream(Arena &arena, unsigned io_threads) {
+    if (layer_ranges.empty()) fail("text encoder weights were not loaded for streaming");
+    stream = std::make_unique<LayerStreamer>(arena, layer_ranges, io_threads);
 }
 
-void TextWeights::load() { materialize_parallel(banks()); }
-
-void TextWeights::unload() {
-    for (auto *b : banks()) b->unload();
-}
+void TextWeights::end_stream() { stream.reset(); }
 
 std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir, bool deferred) {
     auto w = std::make_unique<TextWeights>();
@@ -226,6 +248,21 @@ std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir, bool deferre
         char rel[64];
         std::snprintf(rel, sizeof(rel), "text_encoder/layers/layer_%03d.safetensors", i);
         files.push_back(std::make_unique<SafeTensors>(dir.file(rel)));
+        if (deferred) {
+            LayerStreamer::Layer ranges;
+            std::map<std::string, TextWeights::Range> index;
+            size_t slot_end = 0;
+            for (auto &kv : kMap) {
+                auto &t = files.back()->get(kv.second);
+                const size_t at = (slot_end + 255) / 256 * 256;
+                ranges.push_back({files.back()->fd(), files.back()->file_offset(t), t.nbytes, at});
+                index[kv.first] = {at, t.nbytes};
+                slot_end = at + t.nbytes;
+            }
+            w->layer_ranges.push_back(std::move(ranges));
+            w->layer_index.push_back(std::move(index));
+            continue;
+        }
         auto bank = std::make_unique<TensorBank>("text-layer-" + std::to_string(i));
         for (auto &kv : kMap) {
             auto &t = files.back()->get(kv.second);
