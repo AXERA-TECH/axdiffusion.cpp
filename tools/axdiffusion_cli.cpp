@@ -27,7 +27,8 @@ static void usage() {
                  "       axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT\n"
                  "                       [--image first.png|reference.png]... [--last-image last.png] [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]\n"
                  "                       [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]\n"
-                 "       common: [--device N]   (AXCL card index, default 0)\n");
+                 "       common: [--device N]   (AXCL card index, default 0)\n"
+                 "               [--memory low|resident]   (low: load weights per phase and stream DiT layers from disk)\n");
 }
 
 int main(int argc, char **argv) {
@@ -75,6 +76,11 @@ int main(int argc, char **argv) {
         else if (a == "--quiet") axd::g_verbose = false;
         else if (a == "--lora-dir") opt.lora_dir = next();
         else if (a == "--device") opt.device = std::stoi(next());
+        else if (a == "--memory") {
+            const std::string v = next();
+            if (v != "low" && v != "resident") { std::fprintf(stderr, "bad --memory %s (use low or resident)\n", v.c_str()); return 2; }
+            opt.low_memory = v == "low";
+        }
         else if (a == "--image") req.images.push_back(axd::load_image(next()));
         else if (a == "--last-image") last_image = next();
         else if (a == "--lora") {

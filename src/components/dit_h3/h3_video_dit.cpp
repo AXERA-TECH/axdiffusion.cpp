@@ -408,6 +408,15 @@ VideoDitResult VideoDit::run(const std::vector<uint16_t> &text_hidden, int text_
     VideoDitResult result;
     result.used = layout.used;
     result.padded = padded;
+    // low memory: read ahead through all the steps, so block 0 of the next step loads during the host work
+    // between two steps
+    struct StreamPass {
+        LayerStreamer *s;
+        ~StreamPass() {
+            if (s) s->finish();
+        }
+    } stream_pass{w_.stream.get()};
+    if (w_.stream) w_.stream->start(steps);
     for (int i = 0; i < steps; ++i) {
         if (progress && progress->cancel) throw Cancelled();
         double begin = now_s();
@@ -522,8 +531,22 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
     AXD_LOG("video step %d host prepare: %.2f s", step + 1, t_blocks - t_step);
     Buf cur = s.x[0], next = s.x[1];
     for (int layer = 0; layer < kDitLayers; ++layer) {
-        auto &bank = *w_.blocks;
         const std::string p = "b" + std::to_string(layer) + ".";
+        // resident: the block's tensors live in the bank; low memory: in the slot the streamer hands out
+        const Buf slot = w_.stream ? w_.stream->acquire(layer) : Buf();
+        struct BlockTensors {
+            const VideoDitWeights &w;
+            const Buf &slot;
+            const std::string &prefix;
+            int layer;
+            Buf get(const std::string &name) const {
+                if (!w.stream) return w.blocks->get(name);
+                const auto &index = w.block_index[size_t(layer)];
+                auto it = index.find(name.substr(prefix.size()));
+                if (it == index.end()) fail("tensor '" + name + "' not found in the streamed block");
+                return slot.view(it->second.offset, it->second.size);
+            }
+        } bank{w_, slot, p, layer};
         std::vector<uint16_t> ad = vhost::block_adaln(w_.adaln_w[layer], w_.adaln_b[layer], t_emb, 1, 3);
         // vhost::block_adaln is [3 timesteps, 18*H], row order tag*6+param.
         std::vector<uint16_t> params(size_t(6) * kAdalnSlots * kDitHidden, 0);
@@ -591,6 +614,7 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
                       {"attention_output", s.attention_output},
                       {"residual_workspace", s.residual},
                       {"ffn_workspace", s.ffn}});
+        if (w_.stream) w_.stream->release(layer);  // run() is synchronous: the slot is no longer read
         std::swap(cur, next);
         if (debug && (layer == 0 || layer == kDitLayers - 1)) {
             auto &dst = layer == 0 ? debug->block0 : debug->block49;
@@ -601,6 +625,9 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
     }
 
     AXD_LOG("video step %d blocks: %.2f s (%.3f s/block)", step + 1, now_s() - t_blocks, (now_s() - t_blocks) / kDitLayers);
+    if (w_.stream)
+        AXD_LOG("video step %d block stream: %zu layers read so far, waited %.2f s for weights, read time %.2f s",
+                step + 1, w_.stream->layers_read(), w_.stream->wait_seconds(), w_.stream->io_seconds());
     const auto fad = vhost::final_adaln(w_.final_adaln_w, w_.final_adaln_b, t_emb);
     if (debug) debug->final_adaln = fad;
     s.final_shift.buf().upload(fad.data(), size_t(3) * kDitHidden * 2);
@@ -650,9 +677,23 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
     (void)row;
 }
 
-std::unique_ptr<VideoDitWeights> load_video_dit_weights(const ModelDir &dir) {
+size_t VideoDitWeights::stream_bytes() const {
+    size_t slot = 0;
+    for (auto &layer : block_layers)
+        for (auto &r : layer) slot = std::max(slot, r.slot_offset + r.size);
+    return 2 * ((slot + 4095) / 4096 * 4096);
+}
+
+void VideoDitWeights::begin_stream(Arena &arena, unsigned io_threads) {
+    if (block_layers.empty()) fail("video DiT weights were not loaded for streaming");
+    stream = std::make_unique<LayerStreamer>(arena, block_layers, io_threads);
+}
+
+void VideoDitWeights::end_stream() { stream.reset(); }
+
+std::unique_ptr<VideoDitWeights> load_video_dit_weights(const ModelDir &dir, bool deferred) {
     auto w = std::make_unique<VideoDitWeights>();
-    std::vector<std::unique_ptr<SafeTensors>> files;
+    auto &files = w->files;
     std::vector<TensorBank *> banks;
     auto add_all = [&](TensorBank &bank, SafeTensors &st) {
         for (auto &name : st.names()) {
@@ -685,15 +726,30 @@ std::unique_ptr<VideoDitWeights> load_video_dit_weights(const ModelDir &dir) {
     std::memcpy(w->final_adaln_w.data(), fw.data, fw.nbytes);
     std::memcpy(w->final_adaln_b.data(), fb.data, fb.nbytes);
 
-    w->blocks = std::make_unique<TensorBank>("video-dit-blocks");
+    if (deferred) {
+        w->block_layers.resize(kDitLayers);
+        w->block_index.resize(kDitLayers);
+    } else {
+        w->blocks = std::make_unique<TensorBank>("video-dit-blocks");
+    }
     for (int i = 0; i < kDitLayers; ++i) {
         char rel[64];
         std::snprintf(rel, sizeof(rel), "dit/blocks/block%02d.safetensors", i);
         files.push_back(std::make_unique<SafeTensors>(dir.file(rel)));
         auto &st = *files.back();
+        size_t slot_end = 0;
         for (auto &name : st.names()) {
             auto &t = st.get(name);
-            w->blocks->add_file("b" + std::to_string(i) + "." + name, st.fd(), st.file_offset(t), t.nbytes);
+            if (deferred) {
+                // the host reads the AdaLN tables below; everything else goes through the slot
+                if (name == "adaln_w" || name == "adaln_b") continue;
+                const size_t at = (slot_end + 255) / 256 * 256;
+                w->block_layers[size_t(i)].push_back({st.fd(), st.file_offset(t), t.nbytes, at});
+                w->block_index[size_t(i)][name] = {at, t.nbytes};
+                slot_end = at + t.nbytes;
+            } else {
+                w->blocks->add_file("b" + std::to_string(i) + "." + name, st.fd(), st.file_offset(t), t.nbytes);
+            }
         }
         const auto &aw = st.get("adaln_w");
         const auto &ab = st.get("adaln_b");
@@ -703,8 +759,10 @@ std::unique_ptr<VideoDitWeights> load_video_dit_weights(const ModelDir &dir) {
         std::memcpy(w->adaln_w[i].data(), aw.data, aw.nbytes);
         std::memcpy(w->adaln_b[i].data(), ab.data, ab.nbytes);
     }
+    if (deferred) return w;
     banks.push_back(w->blocks.get());
     materialize_parallel(banks);
+    files.clear();
     return w;
 }
 

@@ -12,8 +12,10 @@
 #include <vector>
 
 #include "h3_dit.hpp"
+#include "layer_stream.hpp"
 #include "model_dir.hpp"
 #include "npu.hpp"
+#include "safetensors.hpp"
 #include "task.hpp"
 #include "video_host.hpp"
 
@@ -30,8 +32,23 @@ struct VideoDitWeights {
     std::vector<std::vector<uint16_t>> adaln_b;  // per block, [18*5376]
     std::vector<uint16_t> final_adaln_w;         // [2*5376,8]
     std::vector<uint16_t> final_adaln_b;         // [2*5376]
+
+    // Low-memory serving: `shared` is placed in an arena and loaded per request, `blocks` stays empty and the
+    // 50 block files are streamed through two arena slots while the DiT runs.
+    std::vector<std::unique_ptr<SafeTensors>> files;  // kept open for reloads and streaming
+    struct Range {
+        size_t offset = 0, size = 0;  // inside the slot
+    };
+    std::vector<LayerStreamer::Layer> block_layers;          // file ranges of each block
+    std::vector<std::map<std::string, Range>> block_index;   // tensor name -> place in the slot
+    std::unique_ptr<LayerStreamer> stream;                    // exists between begin_stream() and end_stream()
+    size_t stream_bytes() const;                              // arena bytes begin_stream() takes
+    void begin_stream(Arena &arena, unsigned io_threads = 6);
+    void end_stream();
 };
-std::unique_ptr<VideoDitWeights> load_video_dit_weights(const ModelDir &dir);
+// deferred: the weights are only described. The caller places `shared` in an arena and materializes it; the
+// blocks are read by the streamer.
+std::unique_ptr<VideoDitWeights> load_video_dit_weights(const ModelDir &dir, bool deferred = false);
 
 struct VideoDitResult {
     std::vector<float> video_rows;  // [video_rows,96], final latent-space rows

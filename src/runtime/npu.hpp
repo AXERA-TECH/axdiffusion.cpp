@@ -80,6 +80,11 @@ public:
     // Take the storage from `arena` instead of owning it (low-memory serving). The bank then lives until the
     // arena is rewound past it; call before allocate()/materialize().
     void place_in(Arena &arena);
+    // Arena-placed banks only: forget the device ranges, because the arena is about to be rewound past them. The
+    // next allocate()/materialize() places and fills the bank again, so its sources (open files, host memory)
+    // must stay valid for as long as the bank may be reloaded.
+    void unload();
+    bool loaded() const { return allocated_ && pending_.empty(); }
     // Reserve space; data is copied when materialize() runs. `src` must stay valid until then.
     void add(const std::string &name, const void *src, size_t size);
     // Entry read from a file range (pread) when materialized; `fd` must stay open until then.
@@ -103,6 +108,7 @@ private:
     friend void materialize_parallel(const std::vector<TensorBank *> &banks, unsigned threads);
     std::string name_;
     std::vector<Pending> pending_;
+    std::vector<Pending> specs_;  // every entry ever added, to reload an arena-placed bank
     std::map<std::string, Buf> entries_;
     size_t total_ = 0;
     bool allocated_ = false;

@@ -9,6 +9,7 @@
 
 #include "model_dir.hpp"
 #include "npu.hpp"
+#include "safetensors.hpp"
 
 namespace axd {
 
@@ -19,11 +20,17 @@ constexpr int kTextPage = 256;
 constexpr int kTextPages = 32;       // paged kernels: KV cache capacity (8192 tokens)
 
 struct TextWeights {
-    std::unique_ptr<TensorBank> embed_bank;
-    Buf embed;                                        // [vocab,5120] bf16 (view into embed_bank)
+    std::unique_ptr<TensorBank> embed_bank;           // "weight": [vocab,5120] bf16
     std::vector<std::unique_ptr<TensorBank>> layers;  // kernel input name -> buffer
+    // Low-memory serving: the banks are placed in an arena and loaded per request with load()/unload().
+    std::vector<std::unique_ptr<SafeTensors>> files;  // kept open for reloads
+    std::vector<TensorBank *> banks() const;
+    size_t bytes() const;
+    void load();
+    void unload();
 };
-std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir);
+// deferred: the weights are only described. The caller places banks() in an arena and calls load().
+std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir, bool deferred = false);
 
 // Vision features injected into the text stream (Qwen3-VL image tokens): rows are global token indices in
 // presentation order; merger / deepstack[k] are [rows.size(),5120] bf16. merger replaces the token embedding,

@@ -4,9 +4,11 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 
+#include "arena.hpp"
 #include "audio_bigvgan.hpp"
 #include "common.hpp"
 #include "debug_io.hpp"
@@ -297,14 +299,33 @@ public:
             AXD_LOG("%s: %.1f s", what, now_s() - tp);
             tp = now_s();
         };
-        text_w_ = load_text_weights(*dir_);
+        low_memory_ = opt.low_memory;
+        text_w_ = load_text_weights(*dir_, low_memory_);
         phase("text encoder weights");
-        dit_w_ = load_video_dit_weights(*dir_);
+        dit_w_ = load_video_dit_weights(*dir_, low_memory_);
         phase("video DiT weights");
-        sol_w_ = load_sol_vae_weights(*dir_);
+        sol_w_ = load_sol_vae_weights(*dir_, low_memory_);
         phase("Sol VAE weights");
-        audio_w_ = load_audio_vae_weights(*dir_);
+        audio_w_ = load_audio_vae_weights(*dir_, low_memory_);
         phase("audio VAE weights");
+        if (low_memory_) {
+            // One arena, as large as the largest phase; the phases of a request use it in turn.
+            const size_t text = text_w_->bytes();
+            const size_t dit = dit_w_->shared->bytes() + dit_w_->stream_bytes();
+            const size_t decode = sol_w_->bank->bytes() + audio_w_->bank->bytes();
+            const size_t need = std::max({text, dit, decode});
+            // room for alignment and for the ends of slabs that the next tensor does not fit into
+            const size_t bytes = (need + need / 16 + (size_t(256) << 20) + 4095) / 4096 * 4096;
+            arena_ = std::make_unique<Arena>("weights", bytes, size_t(2) << 30);
+            for (auto *b : text_w_->banks()) b->place_in(*arena_);
+            dit_w_->shared->place_in(*arena_);
+            sol_w_->bank->place_in(*arena_);
+            audio_w_->bank->place_in(*arena_);
+            AXD_LOG("low memory: weight arena %.2f GiB in %zu slabs (text %.2f, DiT %.2f, decoders %.2f GiB)",
+                    arena_->capacity() / 1073741824.0, arena_->slabs(), text / 1073741824.0, dit / 1073741824.0,
+                    decode / 1073741824.0);
+            phase("weight arena");
+        }
         text_ = std::make_unique<TextEncoder>(*dir_, *text_w_);
         dit_ = std::make_unique<VideoDit>(*dir_, *dit_w_);
         sol_ = std::make_unique<SolVae>(*dir_, *sol_w_);
@@ -328,6 +349,7 @@ public:
         sol_w_.reset();
         dit_w_.reset();
         text_w_.reset();
+        arena_.reset();
         dir_.reset();
         rt_.reset();
     }
@@ -575,7 +597,10 @@ public:
             tv.merger = merger.data();
             for (int k = 0; k < 3; ++k) tv.deepstack[k] = ds[k].data();
             auto mrope = edit::mrope_positions(edit::Presentation{pres.ids, pres.tags, pres.mm_types}, ref_grids);
-            text_hidden = text_->encode(pres.ids, &mrope, &tv);
+            {
+                PhaseScope phase = text_phase(r);
+                text_hidden = text_->encode(pres.ids, &mrope, &tv);
+            }
         } else if (cond_frames) {
             if (!VisionEncoder::available(*dir_) || !text_->supports_vision())
                 fail("img2video text encoding needs the image model's ViT/deepstack kernels");
@@ -604,8 +629,12 @@ public:
             for (int i = 0; i < 3; ++i) tv.deepstack[i] = ds[i].data();
             auto mrope = edit::mrope_positions(
                 edit::Presentation{pres.ids, pres.tags, pres.mm_types}, grids);
-            text_hidden = text_->encode(pres.ids, &mrope, &tv);
+            {
+                PhaseScope phase = text_phase(r);
+                text_hidden = text_->encode(pres.ids, &mrope, &tv);
+            }
         } else {
+            PhaseScope phase = text_phase(r);
             text_hidden = text_->encode(pres.ids);
         }
         if (text_hidden.size() != pres.ids.size() * size_t(kDitTextDim))
@@ -641,6 +670,8 @@ public:
 
         progress("text_refiner");
         t0 = now_s();
+        // The DiT phase lasts until the latents are final: the shared weights and the two block slots.
+        PhaseScope dit_phase = this->dit_phase(r);
         auto refined_text = dit_->refine_text_rows(text_hidden, int(pres.ids.size()));
         r.seconds["text_refiner"] = now_s() - t0;
         AXD_LOG("video text_refiner: %.2f s", r.seconds["text_refiner"]);
@@ -907,6 +938,7 @@ public:
         AXD_LOG("video dit: %.2f s (prepare %.2f s, steps %.2f s)", r.seconds["dit"],
                 r.seconds["dit_prepare"], r.seconds["dit_steps"]);
 
+        dit_phase.end();
         auto latent = video_rows_to_latent(dres.video_rows, g);
         auto alatent = audio_rows_to_latent(dres.audio_rows, g.audio_t);
         dump_f32("final_video_latent.safetensors",
@@ -917,6 +949,80 @@ public:
     }
 
 private:
+    // One phase of a low-memory request: its weights are loaded into the arena on entry and dropped on end()
+    // (or when the scope is left by an exception). A no-op when the weights are resident.
+    class PhaseScope {
+    public:
+        PhaseScope() = default;
+        PhaseScope(H3VideoModel *m, const char *name, Result &r, std::function<void()> load, std::function<void()> drop)
+            : m_(m), name_(name), drop_(std::move(drop)), mark_(m->arena_->mark()) {
+            const double t0 = now_s();
+            try {
+                load();
+            } catch (...) {
+                drop_();
+                m_->arena_->reset_to(mark_);
+                throw;
+            }
+            const double s = now_s() - t0;
+            r.seconds[std::string("load_") + name_] = s;
+            size_t used = 0, total = 0;
+            m_->rt_->cmm(used, total);
+            m_->cmm_peak_ = std::max(m_->cmm_peak_, used);
+            AXD_LOG("low memory: %s phase loaded in %.2f s, arena %.2f / %.2f GiB, CMM %.2f GiB", name_, s,
+                    m_->arena_->used() / 1073741824.0, m_->arena_->capacity() / 1073741824.0, used / 1073741824.0);
+        }
+        PhaseScope(PhaseScope &&o) noexcept : m_(o.m_), name_(o.name_), drop_(std::move(o.drop_)), mark_(std::move(o.mark_)) {
+            o.m_ = nullptr;
+        }
+        PhaseScope &operator=(PhaseScope &&) = delete;
+        ~PhaseScope() { end(); }
+        void end() {
+            if (!m_) return;
+            // every launch of this model is synchronous, so nothing still reads the weights here
+            size_t used = 0, total = 0;
+            m_->rt_->cmm(used, total);
+            m_->cmm_peak_ = std::max(m_->cmm_peak_, used);
+            drop_();
+            m_->arena_->reset_to(mark_);
+            m_ = nullptr;
+        }
+
+    private:
+        H3VideoModel *m_ = nullptr;
+        const char *name_ = "";
+        std::function<void()> drop_;
+        Arena::Mark mark_;
+    };
+
+    PhaseScope text_phase(Result &r) {
+        if (!low_memory_) return {};
+        return PhaseScope(this, "text", r, [this] { text_w_->load(); }, [this] { text_w_->unload(); });
+    }
+    PhaseScope dit_phase(Result &r) {
+        if (!low_memory_) return {};
+        return PhaseScope(
+            this, "dit", r,
+            [this] {
+                dit_w_->shared->materialize();
+                dit_w_->begin_stream(*arena_);
+            },
+            [this] {
+                dit_w_->end_stream();
+                dit_w_->shared->unload();
+            });
+    }
+    PhaseScope decode_phase(Result &r) {
+        if (!low_memory_) return {};
+        return PhaseScope(
+            this, "decoders", r,
+            [this] { materialize_parallel({sol_w_->bank.get(), audio_w_->bank.get()}); },
+            [this] {
+                sol_w_->bank->unload();
+                audio_w_->bank->unload();
+            });
+    }
+
     bool supports_ref2video() const {
         return std::find(configured_tasks_.begin(), configured_tasks_.end(), Task::ref2video) !=
                configured_tasks_.end();
@@ -1009,6 +1115,7 @@ private:
                            const vhost::Geometry &g, Result &r, Progress &progress, double t_all) {
         SolVae::Timing st;
         progress("vae", 0, 2);
+        PhaseScope decode_phase = this->decode_phase(r);
         double t0 = now_s();
         auto frames = sol_->decode(latent, g.latent_t, g.latent_h, g.latent_w, st, &progress, "vae");
         r.seconds["vae"] = now_s() - t0;
@@ -1039,6 +1146,7 @@ private:
         r.seconds["audio_vae"] = now_s() - t0;
         r.metrics["audio_samples"] = double(r.audio.samples.size() / 2);
         AXD_LOG("video audio_vae: %.2f s", r.seconds["audio_vae"]);
+        decode_phase.end();
         if (!debug_dump_dir().empty()) {
             std::vector<uint8_t> decoded;
             decoded.reserve(size_t(frames.frames) * frames.width * frames.height * 3);
@@ -1089,6 +1197,9 @@ private:
     std::vector<Task> configured_tasks_;
     int reference_short_edge_ = 768;
     double load_s_ = 0;
+    bool low_memory_ = false;
+    std::unique_ptr<Arena> arena_;  // low memory: the one weight arena all phases share
+    size_t cmm_peak_ = 0;
 };
 
 }  // namespace

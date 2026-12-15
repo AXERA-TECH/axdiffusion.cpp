@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -9,6 +10,7 @@
 
 #include "model_dir.hpp"
 #include "npu.hpp"
+#include "safetensors.hpp"
 #include "task.hpp"
 #include "video_host.hpp"
 
@@ -16,8 +18,12 @@ namespace axd {
 
 struct SolVaeWeights {
     std::unique_ptr<TensorBank> bank;
+    // Low-memory serving (bank placed in an arena, loaded per request): sources kept for reloads.
+    std::unique_ptr<SafeTensors> file;
+    std::deque<std::vector<uint8_t>> host;
 };
-std::unique_ptr<SolVaeWeights> load_sol_vae_weights(const ModelDir &dir);
+// deferred: the weights are only described. The caller places the bank in an arena and materializes it.
+std::unique_ptr<SolVaeWeights> load_sol_vae_weights(const ModelDir &dir, bool deferred = false);
 
 struct SolVideo {
     int frames = 0, width = 0, height = 0;

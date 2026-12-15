@@ -36,6 +36,10 @@ int main(int argc, char **argv) {
         else if (a == "--lora-dir") opt.lora_dir = v;
         else if (a == "--lora-cache") opt.lora_cache = std::stoi(v);
         else if (a == "--device") opt.device = std::stoi(v);
+        else if (a == "--memory") {
+            if (v != "low" && v != "resident") { std::fprintf(stderr, "bad --memory %s (use low or resident)\n", v.c_str()); return 2; }
+            opt.low_memory = v == "low";
+        }
         else {
             std::fprintf(stderr, "unknown option %s\n", a.c_str());
             return 2;
@@ -44,7 +48,8 @@ int main(int argc, char **argv) {
     if (model_dir.empty()) {
         std::fprintf(stderr,
                      "usage: axdiffusion-server --model DIR [--host H] [--port P] [--out-dir DIR] [--model-name ID]\n"
-                     "                          [--lora-dir DIR] [--lora-cache N] [--web-dir DIR]\n");
+                     "                          [--lora-dir DIR] [--lora-cache N] [--web-dir DIR]\n"
+                     "                          [--memory low|resident]\n");
         return 2;
     }
     std::unique_ptr<axd::ModelPlugin> model;

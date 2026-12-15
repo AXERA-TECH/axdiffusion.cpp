@@ -98,7 +98,7 @@ std::vector<uint16_t> TextEncoder::encode(const std::vector<int32_t> &ids,
 
     // token embeddings (all 256 rows of a page, the tail gets the last token's embedding)
     for (int p = 0; p < pages; ++p) {
-        vocab_->submit(*stream_, {{"input_flat", ctrl(p, kCtrlIds, kTextPage * 4)}, {"weight", w_.embed},
+        vocab_->submit(*stream_, {{"input_flat", ctrl(p, kCtrlIds, kTextPage * 4)}, {"weight", w_.embed_bank->get("weight")},
                                   {"num_tokens", ctrl(p, kCtrlValid + 4, 4)}},
                        {{"output_flat", page_x(p)}});
     }
@@ -175,9 +175,27 @@ std::vector<uint16_t> TextEncoder::encode(const std::vector<int32_t> &ids,
     return hidden;
 }
 
-std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir) {
+std::vector<TensorBank *> TextWeights::banks() const {
+    std::vector<TensorBank *> v = {embed_bank.get()};
+    for (auto &l : layers) v.push_back(l.get());
+    return v;
+}
+
+size_t TextWeights::bytes() const {
+    size_t n = 0;
+    for (auto *b : banks()) n += b->bytes();
+    return n;
+}
+
+void TextWeights::load() { materialize_parallel(banks()); }
+
+void TextWeights::unload() {
+    for (auto *b : banks()) b->unload();
+}
+
+std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir, bool deferred) {
     auto w = std::make_unique<TextWeights>();
-    std::vector<std::unique_ptr<SafeTensors>> files;
+    auto &files = w->files;
     std::vector<TensorBank *> banks;
     files.push_back(std::make_unique<SafeTensors>(dir.file("text_encoder/embed_bf16.safetensors")));
     w->embed_bank = std::make_unique<TensorBank>("text-embedding");
@@ -216,8 +234,9 @@ std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir) {
         banks.push_back(bank.get());
         w->layers.push_back(std::move(bank));
     }
+    if (deferred) return w;
     materialize_parallel(banks);
-    w->embed = w->embed_bank->get("weight");
+    files.clear();
     return w;
 }
 

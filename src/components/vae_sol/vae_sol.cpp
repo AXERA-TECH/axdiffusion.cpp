@@ -50,11 +50,12 @@ struct SolVae::Workspace {
     int max_q = 0, max_kv = 0, max_patch_rows = 0;
 };
 
-std::unique_ptr<SolVaeWeights> load_sol_vae_weights(const ModelDir &dir) {
+std::unique_ptr<SolVaeWeights> load_sol_vae_weights(const ModelDir &dir, bool deferred) {
     auto w = std::make_unique<SolVaeWeights>();
-    SafeTensors st(dir.file("vae/sol_vae_mxfp8.safetensors"));
+    w->file = std::make_unique<SafeTensors>(dir.file("vae/sol_vae_mxfp8.safetensors"));
+    SafeTensors &st = *w->file;
     w->bank = std::make_unique<TensorBank>("sol-vae");
-    std::deque<std::vector<uint8_t>> keep;
+    auto &keep = w->host;
     auto direct = [&](const std::string &dst, const std::string &src) { add_file(*w->bank, dst, st, src); };
     auto f32 = [&](const std::string &dst, const std::string &src) {
         keep.push_back(f32_bytes(st.get(src)));
@@ -89,8 +90,11 @@ std::unique_ptr<SolVaeWeights> load_sol_vae_weights(const ModelDir &dir) {
         direct(b + "w2_scale", p + ".ff.w2.weight_scale");
         direct(b + "w2_bias", p + ".ff.w2.bias");
     }
-    w->bank->materialize();
     AXD_LOG("Sol VAE weights: %.2f GiB", w->bank->bytes() / 1073741824.0);
+    if (deferred) return w;
+    w->bank->materialize();
+    w->host.clear();
+    w->file.reset();
     return w;
 }
 

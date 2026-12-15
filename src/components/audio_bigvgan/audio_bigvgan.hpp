@@ -8,13 +8,16 @@
 
 #include "model_dir.hpp"
 #include "npu.hpp"
+#include "safetensors.hpp"
 
 namespace axd {
 
 struct AudioVaeWeights {
     std::unique_ptr<TensorBank> bank;
+    std::unique_ptr<SafeTensors> file;  // low-memory serving: kept open for reloads
 };
-std::unique_ptr<AudioVaeWeights> load_audio_vae_weights(const ModelDir &dir);
+// deferred: the weights are only described. The caller places the bank in an arena and materializes it.
+std::unique_ptr<AudioVaeWeights> load_audio_vae_weights(const ModelDir &dir, bool deferred = false);
 // Reverse the DiT-side per-channel normalisation.  The returned tensor keeps
 // the saved [32,2,T] channel-major layout.
 std::vector<float> audio_latent_denormalize(const std::vector<float> &latent, int audio_t);

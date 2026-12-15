@@ -237,6 +237,7 @@ void TensorBank::add(const std::string &name, const void *src, size_t size) {
     if (allocated_) fail("tensor bank " + name_ + " already materialized");
     size_t offset = (total_ + 255) / 256 * 256;
     pending_.push_back({name, offset, src, size});
+    specs_.push_back(pending_.back());
     total_ = offset + size;
 }
 
@@ -244,6 +245,7 @@ void TensorBank::add_file(const std::string &name, int fd, uint64_t file_offset,
     if (allocated_) fail("tensor bank " + name_ + " already materialized");
     size_t offset = (total_ + 255) / 256 * 256;
     pending_.push_back({name, offset, nullptr, size, fd, file_offset});
+    specs_.push_back(pending_.back());
     total_ = offset + size;
 }
 
@@ -274,6 +276,13 @@ void TensorBank::allocate() {
 void TensorBank::place_in(Arena &arena) {
     if (allocated_) fail("tensor bank " + name_ + " already materialized");
     arena_ = &arena;
+}
+
+void TensorBank::unload() {
+    if (!arena_) fail("tensor bank " + name_ + " is not placed in an arena");
+    entries_.clear();
+    pending_ = specs_;
+    allocated_ = false;
 }
 
 void TensorBank::fill() {

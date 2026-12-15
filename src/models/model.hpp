@@ -16,6 +16,9 @@ struct ModelOptions {
     std::string lora_dir;  // empty: LoRA disabled
     int lora_cache = 4;    // resident LoRA combinations
     int device = 0;
+    // Low-memory serving: weights are not kept resident. Each phase of a request (text encoder, DiT, decoders)
+    // loads its weights into one shared arena and drops them again, and the DiT layers are streamed from disk.
+    bool low_memory = false;
 };
 
 struct SizePreset {

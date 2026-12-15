@@ -224,6 +224,28 @@ void test_bank_in_arena() {
     }
     arena.reset_to(m);  // the phase is gone, the memory is reusable at once
     CHECK(arena.used() == 0);
+
+    // a bank that is dropped and loaded again each request
+    axd::TensorBank bank("staged");
+    bank.add("mem", mem.data(), mem.size());
+    bank.add_file("disk", tf.fd, 0, 5000);
+    CHECK(throws([&] { bank.unload(); }, "not placed in an arena"));
+    bank.place_in(arena);
+    for (int round = 0; round < 3; ++round) {
+        CHECK(!bank.loaded());
+        arena.alloc(size_t(round) * 1000 + 1);  // the bank lands somewhere else each time
+        bank.materialize();
+        CHECK(bank.loaded());
+        std::vector<uint8_t> got(5000);
+        bank.get("disk").download(got.data(), got.size());
+        CHECK(got == file);
+        CHECK(static_cast<uint8_t *>(bank.get("mem").ptr)[0] == 0x5A);
+        std::memset(bank.get("disk").ptr, 0, 5000);  // whatever the next phase does with the memory
+        bank.unload();
+        CHECK(throws([&] { bank.get("disk"); }, "not found"));
+        arena.reset_to(m);
+    }
+    CHECK(axd::g_fake_allocations == before);
 }
 }  // namespace
 

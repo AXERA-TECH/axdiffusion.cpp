@@ -19,16 +19,19 @@ struct AudioBigVGAN::Kernel {
     std::unique_ptr<Model> model;
 };
 
-std::unique_ptr<AudioVaeWeights> load_audio_vae_weights(const ModelDir &dir) {
+std::unique_ptr<AudioVaeWeights> load_audio_vae_weights(const ModelDir &dir, bool deferred) {
     auto w = std::make_unique<AudioVaeWeights>();
-    SafeTensors st(dir.file("vae/audio_vae_baked.safetensors"));
+    w->file = std::make_unique<SafeTensors>(dir.file("vae/audio_vae_baked.safetensors"));
+    SafeTensors &st = *w->file;
     w->bank = std::make_unique<TensorBank>("audio-bigvgan");
     for (auto &name : st.names()) {
         auto &t = st.get(name);
         w->bank->add_file(name, st.fd(), st.file_offset(t), t.nbytes);
     }
-    w->bank->materialize();
     AXD_LOG("audio VAE weights: %.1f MiB", w->bank->bytes() / 1048576.0);
+    if (deferred) return w;
+    w->bank->materialize();
+    w->file.reset();
     return w;
 }
 
