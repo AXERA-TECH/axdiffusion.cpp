@@ -64,6 +64,7 @@ private:
     ShapeKernels k_;
     struct State;
     std::unique_ptr<State> s_;
+    std::string trace_;  // debugging: name prefix of intermediate dumps, empty when off
 };
 
 }  // namespace axd

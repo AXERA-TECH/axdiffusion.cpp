@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Repack the LTX FP8-block transformer pack for the axdiffusion refiner: only the tensors of the video path are
-kept (the audio branch is not run), every tensor starts on a 4096-byte boundary.
+kept (the audio branch is not run). Tensors are stored back to back, those whose size is a multiple of 4096 first,
+so the large ones all start on a 4096-byte boundary and the file stays a plain safetensors file.
 usage: pack_ltx_refiner.py LTX_FP8BLOCK_DIR OUT_DIR   -> OUT_DIR/shared.safetensors, OUT_DIR/blockNN.safetensors
 """
 import json, os, struct, sys
@@ -13,18 +14,17 @@ def repack(path, out, keep):
     f, base, h = header(path)
     missing = [k for k in keep if k not in h]
     assert not missing, (path, missing)
+    size = lambda k: h[k]['data_offsets'][1] - h[k]['data_offsets'][0]
+    order = [k for k in keep if size(k) % 4096 == 0] + [k for k in keep if size(k) % 4096]
     hdr, off = {}, 0
-    for k in keep:
-        off = (off + 4095) // 4096 * 4096
-        n = h[k]['data_offsets'][1] - h[k]['data_offsets'][0]
-        hdr[k] = {'dtype': h[k]['dtype'], 'shape': h[k]['shape'], 'data_offsets': [off, off + n]}; off += n
-    js = json.dumps({'__metadata__': {'format': 'axd_ltx_refiner_v1'}, **hdr}, separators=(',', ':')).encode()
+    for k in order:
+        hdr[k] = {'dtype': h[k]['dtype'], 'shape': h[k]['shape'], 'data_offsets': [off, off + size(k)]}; off += size(k)
+    js = json.dumps({'__metadata__': {'format': 'pt'}, **hdr}, separators=(',', ':')).encode()
     js += b' ' * ((-(8 + len(js))) % 4096)
     with open(out, 'wb') as o:
-        o.write(struct.pack('<Q', len(js))); o.write(js); pos = 0
-        for k in keep:
-            a, b = hdr[k]['data_offsets']; o.write(b'\0' * (a - pos))
-            f.seek(base + h[k]['data_offsets'][0]); o.write(f.read(b - a)); pos = b
+        o.write(struct.pack('<Q', len(js))); o.write(js)
+        for k in order:
+            f.seek(base + h[k]['data_offsets'][0]); o.write(f.read(size(k)))
     return off
 block = []
 for a in ('attn1', 'attn2'):

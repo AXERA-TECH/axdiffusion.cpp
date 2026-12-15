@@ -528,6 +528,51 @@ public:
         std::vector<float> vit_pixels;
         std::array<int, 3> image_grid{1, 0, 0};
 
+        // stages 1.5 and 2 of a two-stage preset: bridge into the refiner latent space, then refine
+        auto refine_stages = [&](const std::vector<float> &latent, std::vector<float> &ltx, int &ltx_t) {
+            if (!preset.refined) return;
+            if (!bridge_ || !ltx_vae_ || !refiner_)
+                fail("preset " + preset.name +
+                     " needs the refiner files (refine/stage15.safetensors, refine/ltx_dit, refine/ltx_prompt.safetensors, "
+                     "refine/ltx_vae.safetensors)");
+            const std::string injected_ltx = debug_load_path("stage15_ltx_latent");
+            if (!injected_ltx.empty()) {
+                // debugging: start the refiner from a saved stage 1.5 result
+                ltx = read_float_file(injected_ltx, "AXD_LOAD_stage15_ltx_latent", "stage15_ltx_latent");
+                ltx_t = int(ltx.size() / (size_t(128) * g.latent_h * g.latent_w));
+            } else {
+                // stage 1.5: 2x latent upscaler, then the adapter into the refiner's latent space
+                progress("bridge", 0, 1);
+                PhaseScope phase = bridge_phase(r);
+                LatentBridge::Timing bt;
+                std::vector<float> upscaled;
+                ltx = bridge_->run(latent, g.latent_t, g.latent_h, g.latent_w, g.frame_count, ltx_t, bt,
+                                        debug_dump_dir().empty() ? nullptr : &upscaled);
+                phase.end();
+                r.seconds["upscale"] = bt.upscale;
+                r.seconds["adapt"] = bt.adapt;
+                AXD_LOG("video bridge: upscale %.2f s, adapter %.2f s, refiner latent %dx%dx%d", bt.upscale, bt.adapt, ltx_t,
+                        g.latent_h, g.latent_w);
+                if (!upscaled.empty())
+                    dump_f32("stage15_upscaled.safetensors",
+                             {1, vhost::kLatentChannels, g.latent_t, 2 * g.latent_h, 2 * g.latent_w}, upscaled);
+                dump_f32("stage15_ltx_latent.safetensors", {1, 128, ltx_t, g.latent_h, g.latent_w}, ltx);
+            }
+            // stage 2: the refiner denoises the adapter's latent; its first frame stays as it is
+            progress("refine", 0, 3);
+            PhaseScope refine = refine_phase(r);
+            LtxRefiner::Timing rt;
+            ltx = refiner_->run(ltx, ltx_t, g.latent_h, g.latent_w, req.seed, rt, &progress, "refine");
+            refine.end();
+            r.seconds["refine"] = rt.steps;
+            r.metrics["refine_prepare_s"] = rt.prepare;
+            r.metrics["refine_blocks_s"] = rt.blocks;
+            r.metrics["refine_weight_wait_s"] = rt.wait;
+            AXD_LOG("video refine: %d steps %.2f s (blocks %.2f s, waited %.2f s for weights, read time %.2f s), prepare %.2f s",
+                    rt.step_count, rt.steps, rt.blocks, rt.wait, rt.io, rt.prepare);
+            dump_f32("stage2_ltx_latent.safetensors", {1, 128, ltx_t, g.latent_h, g.latent_w}, ltx);
+        };
+
         // Final-latent injection is a decoder-only debugging path.  It is useful when a failure has
         // already been localized past the sampler.
         const std::string injected_video = debug_load_path("final_video_latent");
@@ -543,8 +588,11 @@ public:
             if (int(alat.size()) != size_t(vhost::kAudioChannels) * 2 * g.audio_t)
                 fail("final audio latent has " + std::to_string(alat.size()) + " values, expected " +
                      std::to_string(size_t(vhost::kAudioChannels) * 2 * g.audio_t));
+            std::vector<float> ltx;
+            int ltx_t = 0;
+            refine_stages(latent, ltx, ltx_t);
             progress("vae", 0, 1);
-            decode_and_finish(latent, alat, g, r, progress, t_all);
+            decode_and_finish(latent, alat, g, r, progress, t_all, preset.refined ? &ltx : nullptr, ltx_t);
             return r;
         }
 
@@ -979,41 +1027,7 @@ public:
         dump_f32("final_audio_latent.safetensors", {1, vhost::kAudioChannels, 2, g.audio_t}, alatent);
         std::vector<float> ltx;
         int ltx_t = 0;
-        if (preset.refined) {
-            if (!bridge_ || !ltx_vae_ || !refiner_)
-                fail("preset " + preset.name +
-                     " needs the refiner files (refine/stage15.safetensors, refine/ltx_dit, refine/ltx_prompt.safetensors, "
-                     "refine/ltx_vae.safetensors)");
-            // stage 1.5: 2x latent upscaler, then the adapter into the refiner's latent space
-            progress("bridge", 0, 1);
-            PhaseScope phase = bridge_phase(r);
-            LatentBridge::Timing bt;
-            std::vector<float> upscaled;
-            ltx = bridge_->run(latent, g.latent_t, g.latent_h, g.latent_w, g.frame_count, ltx_t, bt,
-                                    debug_dump_dir().empty() ? nullptr : &upscaled);
-            phase.end();
-            r.seconds["upscale"] = bt.upscale;
-            r.seconds["adapt"] = bt.adapt;
-            AXD_LOG("video bridge: upscale %.2f s, adapter %.2f s, refiner latent %dx%dx%d", bt.upscale, bt.adapt, ltx_t,
-                    g.latent_h, g.latent_w);
-            if (!upscaled.empty())
-                dump_f32("stage15_upscaled.safetensors",
-                         {1, vhost::kLatentChannels, g.latent_t, 2 * g.latent_h, 2 * g.latent_w}, upscaled);
-            dump_f32("stage15_ltx_latent.safetensors", {1, 128, ltx_t, g.latent_h, g.latent_w}, ltx);
-            // stage 2: the refiner denoises the adapter's latent; its first frame stays as it is
-            progress("refine", 0, 3);
-            PhaseScope refine = refine_phase(r);
-            LtxRefiner::Timing rt;
-            ltx = refiner_->run(ltx, ltx_t, g.latent_h, g.latent_w, req.seed, rt, &progress, "refine");
-            refine.end();
-            r.seconds["refine"] = rt.steps;
-            r.metrics["refine_prepare_s"] = rt.prepare;
-            r.metrics["refine_blocks_s"] = rt.blocks;
-            r.metrics["refine_weight_wait_s"] = rt.wait;
-            AXD_LOG("video refine: %d steps %.2f s (blocks %.2f s, waited %.2f s for weights, read time %.2f s), prepare %.2f s",
-                    rt.step_count, rt.steps, rt.blocks, rt.wait, rt.io, rt.prepare);
-            dump_f32("stage2_ltx_latent.safetensors", {1, 128, ltx_t, g.latent_h, g.latent_w}, ltx);
-        }
+        refine_stages(latent, ltx, ltx_t);
         decode_and_finish(latent, alatent, g, r, progress, t_all, preset.refined ? &ltx : nullptr, ltx_t);
         return r;
     }

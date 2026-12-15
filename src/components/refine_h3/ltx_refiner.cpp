@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "common.hpp"
+#include "debug_io.hpp"
 #include "random.hpp"
 
 namespace axd {
@@ -215,14 +216,17 @@ struct LtxRefiner::Ada {
 
 struct LtxRefiner::State {
     int64_t n = 0, prefix = 0, cap = 0;  // tokens, clean prefix tokens, block capacity of the sparse attention
-    DeviceBuffer xa, xb, q, k, v, attn, mod, glog, sq, tk, tv, qbar, kc, vc, thr, lens, nblk, ntok, cos, sin, prompt_mod,
-        zin, vout, dummy;
+    // qb/kb/vb/ob belong to the block-sparse attention alone: its kernels leave the padding of the last block and
+    // of the unused capacity untouched, so that padding must stay as it was first set (zero)
+    DeviceBuffer xa, xb, q, k, v, attn, qb, kb, vb, ob, mod, glog, sq, tk, tv, qbar, kc, vc, thr, lens, nblk, ntok, cos, sin,
+        prompt_mod, zin, vout, dummy;
     State(int64_t tokens, int64_t prefix_tokens)
         : n(tokens), prefix(prefix_tokens), cap(((tokens + kSolBlock - 1) / kSolBlock + kSolChunk - 1) / kSolChunk * kSolChunk),
           xa(size_t(n) * kD * 2, "ltx-x-a"), xb(size_t(n) * kD * 2, "ltx-x-b"),
-          q(size_t(cap) * kSolBlock * kHeads * kHeadDim * 2, "ltx-q"), k(size_t(cap) * kSolBlock * kHeads * kHeadDim * 2, "ltx-k"),
-          v(size_t(cap) * kSolBlock * kHeads * kHeadDim * 2, "ltx-v"),
-          attn(size_t(cap) * kSolBlock * kHeads * kHeadDim * 2, "ltx-attn"), mod(size_t(n) * kD * 2, "ltx-mod"),
+          q(size_t(n) * kD * 2, "ltx-q"), k(size_t(n) * kD * 2, "ltx-k"), v(size_t(n) * kD * 2, "ltx-v"),
+          attn(size_t(n) * kD * 2, "ltx-attn"), qb(size_t(cap) * kSolBlock * kD * 2, "ltx-q-blocks"),
+          kb(size_t(cap) * kSolBlock * kD * 2, "ltx-k-blocks"), vb(size_t(cap) * kSolBlock * kD * 2, "ltx-v-blocks"),
+          ob(size_t(cap) * kSolBlock * kD * 2, "ltx-sparse-out"), mod(size_t(n) * kD * 2, "ltx-mod"),
           glog(size_t(n) * kHeads * 2, "ltx-gate-logits"), sq(size_t(4) * n * 4, "ltx-sq"),
           tk(size_t(kCtx) * kHeads * kHeadDim * 2, "ltx-text-k"), tv(size_t(kCtx) * kHeads * kHeadDim * 2, "ltx-text-v"),
           qbar(size_t(cap) * kHeads * kHeadDim * 4, "ltx-qbar"), kc(size_t(cap) * kHeads * kHeadDim * 2, "ltx-kc"),
@@ -230,7 +234,9 @@ struct LtxRefiner::State {
           lens(size_t(cap) * 4, "ltx-block-lengths"), nblk(64, "ltx-valid-blocks"), ntok(64, "ltx-valid-tokens"),
           cos(size_t(n) * kD, "ltx-cos"), sin(size_t(n) * kD, "ltx-sin"), prompt_mod(size_t(2) * kD * 2, "ltx-prompt-mod"),
           zin(size_t(n) * kC * 2, "ltx-z"), vout(size_t(n) * kC * 2, "ltx-v-out"), dummy(4096, "ltx-dummy") {
-        dummy.buf().fill_zero();
+        for (DeviceBuffer *b : {&xa, &xb, &q, &k, &v, &attn, &qb, &kb, &vb, &ob, &mod, &glog, &sq, &tk, &tv, &qbar, &kc, &vc, &thr,
+                                &dummy})
+            b->buf().fill_zero();
         const int64_t blocks = (n + kSolBlock - 1) / kSolBlock;
         std::vector<float> l(static_cast<size_t>(cap), 1.0f);
         for (int64_t b = 0; b < blocks; ++b) l[size_t(b)] = float(std::min<int64_t>(kSolBlock, n - b * kSolBlock));
@@ -263,6 +269,16 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
     const Buf none = s.dummy.buf();
     auto rows = [&](const Buf &b, int64_t count, int64_t width) { return b.view(0, size_t(count) * width * 2); };
     const std::vector<int64_t> blks = {4, kHeads / 4, cap, kSolBlock, kHeadDim}, sums = {4, kHeads / 4, cap, kHeadDim};
+    // debugging: the first 2 MiB of an intermediate result of the traced blocks
+    auto trace = [&](const char *what, const Buf &b) {
+        if (trace_.empty()) return;
+        const size_t bytes = std::min<size_t>(b.size, size_t(2) << 20);
+        std::vector<uint8_t> host(bytes);
+        b.view(0, bytes).download(host.data(), bytes);
+        const std::string name = trace_ + "_" + what;
+        write_safetensors(debug_dump_dir() + "/" + name + ".safetensors", {{name, "U8", {int64_t(bytes)}, host.data(), bytes}});
+    };
+    trace("in", x);
 
     // --- self-attention
     const std::string a1 = "attn1.";
@@ -278,7 +294,11 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
                     std::vector<ShapeKernels::Out>{{"q_out", rows(s.q, count, kD)}, {"mod_out", rows(s.mod, count, kD)}});
         };
         q_mod(N, ada);
+        trace("q_full", s.q);
+        trace("mod_full", s.mod);
         q_mod(P, clean);  // the clean prefix is modulated for timestep 0
+        trace("q", s.q);
+        trace("mod", s.mod);
         k_.call("ltx-kv",
                 {{"context", rows(s.mod, N, kD), {N, kD}}, {"scale", none, one2}, {"shift", none, one2},
                  {"k_weight", wt(a1 + "to_k.weight"), sq4}, {"k_bias", wt(a1 + "to_k.bias"), dv},
@@ -288,10 +308,13 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
                  {"sq_workspace", s.sq, {4, N, 1}}, {"k_scale", wt(a1 + "to_k.weight_scale"), sc},
                  {"v_scale", wt(a1 + "to_v.weight_scale"), sc}},
                 std::vector<ShapeKernels::Out>{{"k_out", rows(s.k, N, kD)}, {"v_out", rows(s.v, N, kD)}});
+        trace("k", s.k);
+        trace("v", s.v);
         k_.call("ltx-dense-attn",
                 {{"q", rows(s.q, N, kD), {N, kHeads, kHeadDim}}, {"k", rows(s.k, N, kD), {kHeads, N, kHeadDim}},
                  {"v", rows(s.v, N, kD), {kHeads, N, kHeadDim}}, {"attn_mask", none, one2}, {"valid_row", none, one2}},
                 rows(s.attn, N, kD));
+        trace("attn", s.attn);
         auto out = [&](int64_t count, const Ada &m) {
             k_.call("ltx-attn-out",
                     {{"attn_out", rows(s.attn, count, kD), {count, kHeads, kHeadDim}}, {"residual_x", rows(x, count, kD), {count, kD}},
@@ -302,6 +325,7 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
                     rows(y, count, kD), "x_out");
         };
         out(N, ada);
+        trace("sa_full", y);
         out(P, clean);
     } else {
         k_.call("ltx-qkv-sol",
@@ -316,23 +340,32 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
                  {"block_lengths", s.lens, {cap}}, {"q_scale", wt(a1 + "to_q.weight_scale"), sc},
                  {"k_scale", wt(a1 + "to_k.weight_scale"), sc}, {"v_scale", wt(a1 + "to_v.weight_scale"), sc},
                  {"clean_scale", clean.row(kScaleSa), vec}, {"clean_shift", clean.row(kShiftSa), vec}},
-                std::vector<ShapeKernels::Out>{{"q_blks", s.q}, {"k_blks", s.k}, {"v_blks", s.v}, {"qbar", s.qbar},
+                std::vector<ShapeKernels::Out>{{"q_blks", s.qb}, {"k_blks", s.kb}, {"v_blks", s.vb}, {"qbar", s.qbar},
                                                {"kc", s.kc}, {"vc", s.vc}, {"gate_logits_out", s.glog}});
         k_.call("ltx-sol-thresh", {{"qbar", s.qbar, sums}, {"kc", s.kc, sums}, {"valid_blocks_t", s.nblk, {1}}},
                 std::vector<ShapeKernels::Out>{{"threshold_out", s.thr}}, tau);
+        trace("qb", s.qb);
+        trace("kb", s.kb);
+        trace("vb", s.vb);
+        trace("qbar", s.qbar);
+        trace("kc", s.kc);
+        trace("glog", s.glog);
+        trace("thr", s.thr);
         k_.call("ltx-sol-forward",
-                {{"q_blks", s.q, blks}, {"k_blks", s.k, blks}, {"v_blks", s.v, blks}, {"kc", s.kc, sums}, {"vc", s.vc, sums},
+                {{"q_blks", s.qb, blks}, {"k_blks", s.kb, blks}, {"v_blks", s.vb, blks}, {"kc", s.kc, sums}, {"vc", s.vc, sums},
                  {"threshold", s.thr, {4, kHeads / 4, cap}}, {"block_lengths", s.lens, {cap}},
                  {"valid_blocks_t", s.nblk, {1}}, {"valid_tokens_t", s.ntok, {1}}},
-                s.attn, "out_buf");
+                s.ob, "out_buf");
+        trace("ob", s.ob);
         k_.call("ltx-attn-out-pregate",
-                {{"attn_out", rows(s.attn, N, kD), {N, kHeads, kHeadDim}}, {"residual_x", rows(x, N, kD), {N, kD}},
+                {{"attn_out", rows(s.ob, N, kD), {N, kHeads, kHeadDim}}, {"residual_x", rows(x, N, kD), {N, kD}},
                  {"out_weight", wt(a1 + "to_out.0.weight"), sq4}, {"out_bias", wt(a1 + "to_out.0.bias"), dv},
                  {"gate", ada.row(kGateSa), vec}, {"gate_logits", s.glog, {N, kHeads}},
                  {"out_scale", wt(a1 + "to_out.0.weight_scale"), sc}, {"clean_gate", clean.row(kGateSa), vec}},
                 rows(y, N, kD), "x_out");
     }
     std::swap(x, y);
+    trace("sa", x);
 
     // --- cross-attention to the prompt context
     const std::string a2 = "attn2.";
@@ -345,6 +378,8 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
              {"sq_workspace", s.sq, {4, N, 1}}, {"q_scale", wt(a2 + "to_q.weight_scale"), sc},
              {"clean_scale", clean.row(kScaleCa), vec}, {"clean_shift", clean.row(kShiftCa), vec}},
             std::vector<ShapeKernels::Out>{{"q_out", rows(s.q, N, kD)}, {"gate_logits_out", s.glog}});
+    trace("ca_q", s.q);
+    trace("ca_glog", s.glog);
     k_.call("ltx-kv",
             {{"context", w_.shared->get("context"), {kCtx, kD}},
              {"scale", prompt_mod.view(size_t(kD) * 2, size_t(kD) * 2), vec}, {"shift", prompt_mod.view(0, size_t(kD) * 2), vec},
@@ -354,10 +389,13 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
              {"sq_workspace", s.sq, {4, kCtx, 1}}, {"k_scale", wt(a2 + "to_k.weight_scale"), sc},
              {"v_scale", wt(a2 + "to_v.weight_scale"), sc}},
             std::vector<ShapeKernels::Out>{{"k_out", s.tk}, {"v_out", s.tv}});
+    trace("ca_k", s.tk);
+    trace("ca_v", s.tv);
     k_.call("ltx-dense-attn",
             {{"q", rows(s.q, N, kD), {N, kHeads, kHeadDim}}, {"k", s.tk, {kCtx, kHeads, kHeadDim}},
              {"v", s.tv, {kCtx, kHeads, kHeadDim}}, {"attn_mask", none, one2}, {"valid_row", none, one2}},
             rows(s.attn, N, kD));
+    trace("ca_attn", s.attn);
     k_.call("ltx-attn-out-pregate",
             {{"attn_out", rows(s.attn, N, kD), {N, kHeads, kHeadDim}}, {"residual_x", rows(x, N, kD), {N, kD}},
              {"out_weight", wt(a2 + "to_out.0.weight"), sq4}, {"out_bias", wt(a2 + "to_out.0.bias"), dv},
@@ -365,6 +403,7 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
              {"out_scale", wt(a2 + "to_out.0.weight_scale"), sc}, {"clean_gate", clean.row(kGateCa), vec}},
             rows(y, N, kD), "x_out");
     std::swap(x, y);
+    trace("ca", x);
 
     // --- feed-forward
     k_.call("ltx-ffn",
@@ -434,8 +473,19 @@ std::vector<float> LtxRefiner::run(const std::vector<float> &latent, int T, int 
                 mod2[i] = f32_to_bf16(bf16r(w_.prompt_table[size_t(b)][i]) + t_prompt.values[i]);
             s.prompt_mod.buf().upload(mod2.data(), mod2.size() * 2);
             const Buf slot = w_.stream->acquire(b);
+            trace_ = !debug_dump_dir().empty() && step == 0 && b < 2 ? "trace_b" + std::to_string(b) : "";
             block(b, slot, ada, clean, s.prompt_mod, kTaus[step], x, y);
             w_.stream->release(b);
+            if (!debug_dump_dir().empty() && (b < 3 || b == kBlocks - 1)) {
+                // every 97th token row of the block output, for comparison with a reference
+                std::vector<uint16_t> all(size_t(N) * kD), some;
+                x.download(all.data(), all.size() * 2);
+                for (int64_t r = 0; r < N; r += 97) some.insert(some.end(), &all[size_t(r) * kD], &all[size_t(r + 1) * kD]);
+                char name[64];
+                std::snprintf(name, sizeof name, "refine_s%d_b%02d", step, b);
+                write_safetensors(debug_dump_dir() + "/" + name + ".safetensors",
+                                  {{name, "BF16", {int64_t(some.size() / kD), kD}, some.data(), some.size() * 2}});
+            }
         }
         timing.blocks += now_s() - tb;
         // output layer: rows are (shift, scale); the clean prefix uses the timestep-0 embedding
@@ -452,6 +502,11 @@ std::vector<float> LtxRefiner::run(const std::vector<float> &latent, int T, int 
                  {"weight", w_.shared->get("proj_out.weight"), {kC, kD}}, {"bias", w_.shared->get("proj_out.bias"), {kC}}},
                 s.vout);
         s.vout.buf().download(host.data(), host.size() * 2);
+        if (!debug_dump_dir().empty()) {
+            char name[64];
+            std::snprintf(name, sizeof name, "refine_s%d_v", step);
+            write_safetensors(debug_dump_dir() + "/" + name + ".safetensors", {{name, "BF16", {N, kC}, host.data(), host.size() * 2}});
+        }
         for (size_t i = 0; i < z.size(); ++i) z[i] += bf16_to_f32(host[i]) * (next - sigma);
         std::copy(clean0.begin(), clean0.end(), z.begin());
         AXD_LOG("ltx refiner step %d/%d (sigma %.4f -> %.4f): %.2f s", step + 1, kSteps, sigma, next, now_s() - tb);
