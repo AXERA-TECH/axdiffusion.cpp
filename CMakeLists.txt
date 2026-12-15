@@ -54,7 +54,7 @@ add_library(axdcore STATIC ${AXD_SOURCES} third_party/unicode.cpp third_party/un
 target_include_directories(axdcore PUBLIC
   src/runtime
   src/components/tokenizer src/components/text_qwen src/components/dit_h3 src/components/lora src/components/vae_image src/components/vision_qwen
-  src/components/video_host src/components/vae_sol src/components/audio_bigvgan
+  src/components/video_host src/components/vae_sol src/components/audio_bigvgan src/components/refine_h3
   src/models src/models/minimax_h3_image src/models/minimax_h3_video src/models/qwen_image21
   src/server ${CMAKE_BINARY_DIR}/gen
   third_party)

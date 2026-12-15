@@ -14,6 +14,7 @@
 #include "debug_io.hpp"
 #include "edit_host.hpp"
 #include "h3_image_vae_encoder.hpp"
+#include "h3_latent_bridge.hpp"
 #include "h3_video_dit.hpp"
 #include "json.hpp"
 #include "model.hpp"
@@ -310,12 +311,17 @@ public:
         phase("Sol VAE weights");
         audio_w_ = load_audio_vae_weights(*dir_, low_memory_);
         phase("audio VAE weights");
+        if (dir_->exists("refine/stage15.safetensors")) {
+            bridge_w_ = load_latent_bridge_weights(*dir_, low_memory_);
+            phase("latent bridge weights");
+        }
         if (low_memory_) {
             // One arena, as large as the largest phase; the phases of a request use it in turn.
             const size_t text = text_w_->embed_bank->bytes() + text_w_->stream_bytes();
             const size_t dit = dit_w_->shared->bytes() + dit_w_->stream_bytes();
             const size_t decode = sol_w_->bank->bytes() + audio_w_->bank->bytes();
-            const size_t need = std::max({text, dit, decode});
+            const size_t bridge = bridge_w_ ? bridge_w_->bank->bytes() : 0;
+            const size_t need = std::max({text, dit, decode, bridge});
             // room for alignment and for the ends of slabs that the next tensor does not fit into
             const size_t bytes = (need + need / 16 + (size_t(256) << 20) + 4095) / 4096 * 4096;
             arena_ = std::make_unique<Arena>("weights", bytes, size_t(2) << 30);
@@ -323,6 +329,7 @@ public:
             dit_w_->shared->place_in(*arena_);
             sol_w_->bank->place_in(*arena_);
             audio_w_->bank->place_in(*arena_);
+            if (bridge_w_) bridge_w_->bank->place_in(*arena_);
             AXD_LOG("low memory: weight arena %.2f GiB in %zu slabs (text %.2f, DiT %.2f, decoders %.2f GiB)",
                     arena_->capacity() / 1073741824.0, arena_->slabs(), text / 1073741824.0, dit / 1073741824.0,
                     decode / 1073741824.0);
@@ -332,6 +339,7 @@ public:
         dit_ = std::make_unique<VideoDit>(*dir_, *dit_w_);
         sol_ = std::make_unique<SolVae>(*dir_, *sol_w_);
         audio_ = std::make_unique<AudioBigVGAN>(*dir_, *audio_w_);
+        if (bridge_w_) bridge_ = std::make_unique<LatentBridge>(*dir_, *bridge_w_);
         phase("video kernels");
         load_s_ = now_s() - t0;
         size_t used = 0, total = 0;
@@ -946,6 +954,25 @@ public:
         dump_f32("final_video_latent.safetensors",
                  {1, vhost::kLatentChannels, g.latent_t, g.latent_h, g.latent_w}, latent);
         dump_f32("final_audio_latent.safetensors", {1, vhost::kAudioChannels, 2, g.audio_t}, alatent);
+        if (preset.refined && bridge_) {
+            // stage 1.5: 2x latent upscaler, then the adapter into the refiner's latent space
+            progress("bridge", 0, 1);
+            PhaseScope phase = bridge_phase(r);
+            LatentBridge::Timing bt;
+            int ltx_t = 0;
+            std::vector<float> upscaled;
+            auto ltx = bridge_->run(latent, g.latent_t, g.latent_h, g.latent_w, g.frame_count, ltx_t, bt,
+                                    debug_dump_dir().empty() ? nullptr : &upscaled);
+            phase.end();
+            r.seconds["upscale"] = bt.upscale;
+            r.seconds["adapt"] = bt.adapt;
+            AXD_LOG("video bridge: upscale %.2f s, adapter %.2f s, refiner latent %dx%dx%d", bt.upscale, bt.adapt, ltx_t,
+                    g.latent_h, g.latent_w);
+            if (!upscaled.empty())
+                dump_f32("stage15_upscaled.safetensors",
+                         {1, vhost::kLatentChannels, g.latent_t, 2 * g.latent_h, 2 * g.latent_w}, upscaled);
+            dump_f32("stage15_ltx_latent.safetensors", {1, 128, ltx_t, g.latent_h, g.latent_w}, ltx);
+        }
         decode_and_finish(latent, alatent, g, r, progress, t_all, preset.refined);
         return r;
     }
@@ -1022,6 +1049,11 @@ private:
                 dit_w_->end_stream();
                 dit_w_->shared->unload();
             });
+    }
+    PhaseScope bridge_phase(Result &r) {
+        if (!low_memory_) return {};
+        return PhaseScope(
+            this, "bridge", r, [this] { bridge_w_->bank->materialize(); }, [this] { bridge_w_->bank->unload(); });
     }
     PhaseScope decode_phase(Result &r) {
         if (!low_memory_) return {};
@@ -1208,6 +1240,8 @@ private:
     std::unique_ptr<VideoDit> dit_;
     std::unique_ptr<SolVae> sol_;
     std::unique_ptr<AudioBigVGAN> audio_;
+    std::unique_ptr<LatentBridgeWeights> bridge_w_;
+    std::unique_ptr<LatentBridge> bridge_;
     std::unique_ptr<VisionEncoder> vit_;
     std::unique_ptr<VaeEncoder> vae_enc_;
     std::vector<Preset> presets_;
