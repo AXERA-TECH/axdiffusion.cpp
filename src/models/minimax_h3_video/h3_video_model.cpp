@@ -15,6 +15,7 @@
 #include "edit_host.hpp"
 #include "h3_image_vae_encoder.hpp"
 #include "h3_latent_bridge.hpp"
+#include "ltx_frame_encoder.hpp"
 #include "ltx_refiner.hpp"
 #include "ltx_video_decoder.hpp"
 #include "h3_video_dit.hpp"
@@ -43,6 +44,7 @@ struct Preset {
     int frame_count = 0, latent_t = 0, latent_h = 0, latent_w = 0, audio_t = 0;
     bool sol_ready = false;
     bool refined = false;  // stage 1 of the two-stage flow: the latent goes to the refiner, not the Sol VAE
+    int out_width = 0, out_height = 0;  // two-stage: size of the finished video, which is what a request names
 };
 
 std::string shape_text(const std::vector<int64_t> &shape) {
@@ -119,6 +121,11 @@ std::vector<Preset> load_presets(const ModelDir &dir) {
         v.audio_t = p.at("audio_t").get<int>();
         v.sol_ready = p.value("sol_ready", false);
         v.refined = p.value("refined", false);
+        if (v.refined) {
+            auto o = p.at("output").get<std::vector<int>>();
+            if (o.size() != 2 || o[0] <= 0 || o[1] <= 0) fail(v.name + ": a two-stage preset needs output [width, height]");
+            v.out_width = o[0], v.out_height = o[1];
+        }
         out.push_back(std::move(v));
     }
     if (out.empty()) fail("config/presets.json has no presets");
@@ -321,6 +328,10 @@ public:
             ltx_vae_w_ = load_ltx_vae_weights(*dir_, low_memory_);
             phase("LTX VAE weights");
         }
+        if (dir_->exists("refine/ltx_vae_encoder.safetensors")) {
+            frame_enc_w_ = load_ltx_frame_encoder_weights(*dir_, low_memory_);
+            phase("LTX frame encoder weights");
+        }
         if (dir_->exists("refine/ltx_dit/shared.safetensors")) {
             if (!low_memory_) fail("the refiner weights are streamed: the two-stage model needs low memory mode");
             refiner_w_ = load_ltx_refiner_weights(*dir_, true);
@@ -334,7 +345,8 @@ public:
             const size_t bridge = bridge_w_ ? bridge_w_->bank->bytes() : 0;
             const size_t ltx_vae = ltx_vae_w_ ? ltx_vae_w_->bank->bytes() : 0;
             const size_t refine = refiner_w_ ? refiner_w_->shared->bytes() + refiner_w_->stream_bytes() : 0;
-            const size_t need = std::max({text, dit, decode, bridge, ltx_vae, refine});
+            const size_t frame_enc = frame_enc_w_ ? frame_enc_w_->bank->bytes() : 0;
+            const size_t need = std::max({text, dit, decode, bridge, ltx_vae, refine, frame_enc});
             // room for alignment and for the ends of slabs that the next tensor does not fit into
             const size_t bytes = (need + need / 16 + (size_t(256) << 20) + 4095) / 4096 * 4096;
             arena_ = std::make_unique<Arena>("weights", bytes, size_t(2) << 30);
@@ -345,6 +357,7 @@ public:
             if (bridge_w_) bridge_w_->bank->place_in(*arena_);
             if (ltx_vae_w_) ltx_vae_w_->bank->place_in(*arena_);
             if (refiner_w_) refiner_w_->shared->place_in(*arena_);
+            if (frame_enc_w_) frame_enc_w_->bank->place_in(*arena_);
             AXD_LOG("low memory: weight arena %.2f GiB in %zu slabs (text %.2f, DiT %.2f, decoders %.2f GiB)",
                     arena_->capacity() / 1073741824.0, arena_->slabs(), text / 1073741824.0, dit / 1073741824.0,
                     decode / 1073741824.0);
@@ -357,6 +370,7 @@ public:
         if (bridge_w_) bridge_ = std::make_unique<LatentBridge>(*dir_, *bridge_w_);
         if (ltx_vae_w_) ltx_vae_ = std::make_unique<LtxVideoDecoder>(*dir_, *ltx_vae_w_);
         if (refiner_w_) refiner_ = std::make_unique<LtxRefiner>(*dir_, *refiner_w_);
+        if (frame_enc_w_) frame_enc_ = std::make_unique<LtxFrameEncoder>(*dir_, *frame_enc_w_);
         phase("video kernels");
         load_s_ = now_s() - t0;
         size_t used = 0, total = 0;
@@ -366,9 +380,11 @@ public:
     }
 
     ~H3VideoModel() override {
+        frame_enc_.reset();
         refiner_.reset();
         ltx_vae_.reset();
         bridge_.reset();
+        frame_enc_w_.reset();
         refiner_w_.reset();
         ltx_vae_w_.reset();
         bridge_w_.reset();
@@ -456,7 +472,27 @@ public:
     double load_seconds() const override { return load_s_; }
     Runtime &runtime() override { return *rt_; }
 
+    // A two-stage preset is requested by the size of the finished video; stage 1 then runs on the preset's own
+    // (half-size) canvas.
     Result run(const Request &req, Progress &progress) override {
+        const int frame_count = req.frames > 1 ? req.frames : int(std::llround(3.0 * kVideoFps));
+        for (auto &p : presets_) {
+            if (!p.refined) continue;
+            const bool frames_match = vhost::video_geometry_frames(frame_count, p.width, p.height).frame_count == p.frame_count;
+            if (p.out_width == req.width && p.out_height == req.height && frames_match) {
+                Request canvas = req;
+                canvas.width = p.width;
+                canvas.height = p.height;
+                return run_canvas(canvas, progress);
+            }
+            if (p.width == req.width && p.height == req.height && frames_match)
+                fail("preset " + p.name + " makes a " + std::to_string(p.out_width) + "x" + std::to_string(p.out_height) +
+                     " video; request that size");
+        }
+        return run_canvas(req, progress);
+    }
+
+    Result run_canvas(const Request &req, Progress &progress) {
         if (std::find(configured_tasks_.begin(), configured_tasks_.end(), req.task) == configured_tasks_.end())
             fail(std::string("task ") + task_name(req.task) + " is not supported by this model");
         const bool is_ref = req.task == Task::ref2video;
@@ -558,12 +594,36 @@ public:
                              {1, vhost::kLatentChannels, g.latent_t, 2 * g.latent_h, 2 * g.latent_w}, upscaled);
                 dump_f32("stage15_ltx_latent.safetensors", {1, 128, ltx_t, g.latent_h, g.latent_w}, ltx);
             }
-            // stage 2: the refiner denoises the adapter's latent; its first frame stays as it is
+            // An image-conditioned video that starts from a given picture: that picture, encoded at the size of the
+            // finished video, becomes the first latent frame and stays fixed while the refiner works on the rest.
+            const auto first = std::find(keyframe_indices.begin(), keyframe_indices.end(), 0);
+            const bool keep_first = cond_frames > 0 && first != keyframe_indices.end();
+            if (keep_first) {
+                if (!frame_enc_)
+                    fail("preset " + preset.name + " needs refine/ltx_vae_encoder.safetensors for an image-to-video request");
+                const Image &src = req.images[size_t(first - keyframe_indices.begin())];
+                const double te = now_s();
+                PhaseScope enc_phase = frame_encoder_phase(r);
+                const Image frame0 = edit::resize_lanczos(crop_to_aspect(src, preset.out_width, preset.out_height),
+                                                          preset.out_width, preset.out_height);
+                dump_tensor("first_frame_image.safetensors", "U8", {frame0.height, frame0.width, 3}, frame0.rgb.data(),
+                            frame0.rgb.size());
+                const auto f0 = frame_enc_->encode(frame0);
+                dump_f32("first_frame_latent.safetensors", {128, g.latent_h, g.latent_w}, f0);
+                enc_phase.end();
+                const size_t hw = size_t(g.latent_h) * g.latent_w;
+                if (f0.size() != size_t(128) * hw) fail("the first-frame latent does not match the refiner canvas");
+                for (int c = 0; c < 128; ++c)
+                    std::copy(&f0[size_t(c) * hw], &f0[size_t(c + 1) * hw], &ltx[size_t(c) * ltx_t * hw]);
+                r.seconds["first_frame_encode"] = now_s() - te;
+                AXD_LOG("video first frame encoded at %dx%d: %.2f s", preset.out_width, preset.out_height, now_s() - te);
+            }
+            // stage 2: the refiner denoises the adapter's latent
             progress("refine", 0, 3);
             PhaseScope refine = refine_phase(r);
             LtxRefiner::Timing rt;
             // a video that starts from a given image keeps its first latent frame as the refiner's clean condition
-            ltx = refiner_->run(ltx, ltx_t, g.latent_h, g.latent_w, req.seed, cond_frames > 0, rt, &progress, "refine");
+            ltx = refiner_->run(ltx, ltx_t, g.latent_h, g.latent_w, req.seed, keep_first, rt, &progress, "refine");
             refine.end();
             r.seconds["refine"] = rt.steps;
             r.metrics["refine_prepare_s"] = rt.prepare;
@@ -1111,6 +1171,11 @@ private:
         return PhaseScope(
             this, "bridge", r, [this] { bridge_w_->bank->materialize(); }, [this] { bridge_w_->bank->unload(); });
     }
+    PhaseScope frame_encoder_phase(Result &r) {
+        if (!low_memory_) return {};
+        return PhaseScope(
+            this, "ltx frame encoder", r, [this] { frame_enc_w_->bank->materialize(); }, [this] { frame_enc_w_->bank->unload(); });
+    }
     PhaseScope refine_phase(Result &r) {
         return PhaseScope(
             this, "refine", r,
@@ -1336,6 +1401,8 @@ private:
     std::unique_ptr<LtxVideoDecoder> ltx_vae_;
     std::unique_ptr<LtxRefinerWeights> refiner_w_;
     std::unique_ptr<LtxRefiner> refiner_;
+    std::unique_ptr<LtxFrameEncoderWeights> frame_enc_w_;
+    std::unique_ptr<LtxFrameEncoder> frame_enc_;
     std::unique_ptr<VisionEncoder> vit_;
     std::unique_ptr<VaeEncoder> vae_enc_;
     std::vector<Preset> presets_;

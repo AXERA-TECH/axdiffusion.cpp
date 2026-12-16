@@ -537,6 +537,12 @@ def write_config(out: Path, entries: list[dict], image_link: str, vae_link: str,
                 plist.append({"name": f"{short_edge}p/{ratio}/{dur}s", "width": w, "height": h,
                               "aspect_ratio": ratio, "duration_seconds": dur, "frame_count": frames,
                               "latent": [lt, h // 16, w // 16], "audio_t": at, "sol_ready": sol_ready(geom)})
+    # Two-stage 15 s: stage 1 on a half-size canvas, then the LTX refiner and VAE make the 1344x768 video.  Listed only
+    # when the refiner files are in the model directory.
+    if (out / "refine/ltx_dit/shared.safetensors").exists():
+        plist.append({"name": "768p/16:9/15s", "width": 672, "height": 384, "aspect_ratio": "16:9",
+                      "duration_seconds": 15, "frame_count": 362, "latent": [107, 24, 42], "audio_t": 603,
+                      "sol_ready": False, "refined": True, "output": [1344, 768]})
     presets = {"presets": plist}
     (cfg / "presets.json").write_text(json.dumps(presets, indent=1) + "\n")
     (cfg / "sigma.json").write_text(json.dumps({
