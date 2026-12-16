@@ -197,6 +197,28 @@ NPU 内存峰值 30.8–33.6 GiB。这两档适合先试提示词和构图，画
 
 768p 5 秒需要 NPU 内存不少于约 42 GiB；“—”为未单独采样，进程常驻内存一列用原生 ax_engine 后端测得。
 
+### 低内存模式与 15 秒长视频
+
+`--memory low`（命令行和服务都支持）让各阶段的权重用到时才载入 NPU 内存，DiT 逐层从磁盘读入，速度与常驻模式相当：
+
+| 任务 | 预设 | 总耗时 | NPU 内存峰值 |
+|---|---|---|---|
+| 文生视频 | 15 秒 1344×768（361 帧） | **541 s** | 9.1 GiB |
+| 首帧生视频 | 15 秒 1344×768 | **554 s** | 10.7 GiB |
+| 文生视频 | 768p 16:9 5 秒 | **512 s** | 7.3 GiB |
+
+15 秒预设分两阶段：先在 672×384 上 4 步生成全片，潜空间放大 2 倍并转到精修模型（LTX-2.5）的潜空间，
+在 1344×768 上精修 3 步（只精修画面，音频来自第一阶段），再由精修模型的视频解码器出片；首帧生视频时首帧在
+1344×768 上编码并在精修中保持不变。它只在低内存模式下可用，常驻进程请求它会直接报错。
+低内存模式需要模型目录里的 `dit_fp8/`（逐层读入的 DiT），15 秒预设还需要 `refine/`；
+`export/add_two_stage.py` 把这两部分和对应 kernel、预设加进已有的模型目录。
+
+```bash
+./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --memory low --task txt2video \
+    --prompt "A golden retriever runs along a sunny beach, waves rolling in, the camera follows at dog height" \
+    --resolution 1344x768 --duration 15 --out beach_15s.mp4
+```
+
 文生视频和首帧生视频用一个模型目录，参考图生视频使用另一套 DiT 权重，是另一个模型目录。两个目录各自完整，
 结构与图像模型目录相同（`axdiffusion.json`、`axmodels/`、`config/`、`dit/`、`text_encoder/`、`vit/`、`vae/`）：
 
