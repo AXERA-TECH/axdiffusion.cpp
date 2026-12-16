@@ -249,8 +249,8 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
             if (aspect != "auto" && std::find(ratios.begin(), ratios.end(), aspect) == ratios.end())
                 return json_error(res, 400, "aspect_ratio must be auto, 21:9, 16:9, 4:3, 1:1, 3:4 or 9:16");
             double duration = target.value("duration_seconds", 3.0);
-            if (duration != 3.0 && duration != 5.0)
-                return json_error(res, 400, "duration_seconds must be 3 or 5");
+            if (duration != 3.0 && duration != 5.0 && duration != 15.0)
+                return json_error(res, 400, "duration_seconds must be 3, 5 or 15");
             r.frames = frames_for_duration(duration);
             r.fps = float(kVideoFps);
 

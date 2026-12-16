@@ -4,7 +4,7 @@
 //                   [--blocks N] [--dump-dir DIR] [--quiet]
 //   axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT
 //                   [--image first.png|reference.png]... [--last-image last.png] [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]
-//                   [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]
+//                   [--duration 3|5|15] [--steps 4|8] [--seed N] [--out out.mp4]
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -26,7 +26,7 @@ static void usage() {
                  "                       [--refine 1|2]   (two-pass: half-size image, then N steps at --size)\n"
                  "       axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT\n"
                  "                       [--image first.png|reference.png]... [--last-image last.png] [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]\n"
-                 "                       [--duration 3|5] [--steps 4|8] [--seed N] [--out out.mp4]\n"
+                 "                       [--duration 3|5|15] [--steps 4|8] [--seed N] [--out out.mp4]\n"
                  "       common: [--device N]   (AXCL card index, default 0)\n"
                  "               [--memory low|resident]   (low: load weights per phase and stream DiT layers from disk)\n");
 }

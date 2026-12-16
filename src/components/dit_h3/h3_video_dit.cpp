@@ -956,8 +956,9 @@ std::unique_ptr<VideoDitWeights> load_video_dit_weights(const ModelDir &dir, boo
         banks.push_back(&bank);
     };
 
-    // dit_fp8/ is the reference FP8 pack as it is (safetensors files named .pt, block files not zero-padded)
-    w->fp8 = dir.exists("dit_fp8/shared.pt");
+    // dit_fp8/ is the reference FP8 pack as it is (safetensors files named .pt, block files not zero-padded).  It
+    // serves low memory mode (blocks streamed from disk); resident mode keeps the NVFP4 tiers in dit/.
+    w->fp8 = deferred && dir.exists("dit_fp8/shared.pt");
     files.push_back(std::make_unique<SafeTensors>(dir.file(w->fp8 ? "dit_fp8/shared.pt" : "dit/shared.safetensors")));
     auto &shared = *files.back();
     shared.read_all({"condition_proj.", "video_patch_proj.", "audio_patch_proj.", "adaln_t_table", "rope.inv_freq"});

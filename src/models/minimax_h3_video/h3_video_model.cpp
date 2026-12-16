@@ -320,20 +320,21 @@ public:
         phase("Sol VAE weights");
         audio_w_ = load_audio_vae_weights(*dir_, low_memory_);
         phase("audio VAE weights");
-        if (dir_->exists("refine/stage15.safetensors")) {
+        // The two-stage preset streams the LTX refiner from disk, so its parts load only in low memory mode; a
+        // resident process serves the single-stage presets and refuses the two-stage one.
+        if (low_memory_ && dir_->exists("refine/stage15.safetensors")) {
             bridge_w_ = load_latent_bridge_weights(*dir_, low_memory_);
             phase("latent bridge weights");
         }
-        if (dir_->exists("refine/ltx_vae.safetensors")) {
+        if (low_memory_ && dir_->exists("refine/ltx_vae.safetensors")) {
             ltx_vae_w_ = load_ltx_vae_weights(*dir_, low_memory_);
             phase("LTX VAE weights");
         }
-        if (dir_->exists("refine/ltx_vae_encoder.safetensors")) {
+        if (low_memory_ && dir_->exists("refine/ltx_vae_encoder.safetensors")) {
             frame_enc_w_ = load_ltx_frame_encoder_weights(*dir_, low_memory_);
             phase("LTX frame encoder weights");
         }
-        if (dir_->exists("refine/ltx_dit/shared.safetensors")) {
-            if (!low_memory_) fail("the refiner weights are streamed: the two-stage model needs low memory mode");
+        if (low_memory_ && dir_->exists("refine/ltx_dit/shared.safetensors")) {
             refiner_w_ = load_ltx_refiner_weights(*dir_, true);
             phase("LTX refiner weights");
         }
@@ -409,6 +410,12 @@ public:
         i.name = "minimax-h3-video";
         i.tasks = configured_tasks_;
         for (auto &p : presets_) {
+            if (p.refined) {  // listed by the size of the finished video
+                const bool ready = two_stage_ready();
+                if (ready) i.sizes.push_back({p.out_width, p.out_height});
+                i.presets.push_back({p.name, p.out_width, p.out_height, p.duration, ready});
+                continue;
+            }
             if (p.sol_ready) i.sizes.push_back({p.width, p.height});
             i.presets.push_back({p.name, p.width, p.height, p.duration, p.sol_ready});
         }
@@ -470,6 +477,7 @@ public:
     }
 
     double load_seconds() const override { return load_s_; }
+    bool two_stage_ready() const { return refiner_ && bridge_ && ltx_vae_; }
     Runtime &runtime() override { return *rt_; }
 
     // A two-stage preset is requested by the size of the finished video; stage 1 then runs on the preset's own
@@ -480,6 +488,9 @@ public:
             if (!p.refined) continue;
             const bool frames_match = vhost::video_geometry_frames(frame_count, p.width, p.height).frame_count == p.frame_count;
             if (p.out_width == req.width && p.out_height == req.height && frames_match) {
+                if (!two_stage_ready())
+                    fail("preset " + p.name + (low_memory_ ? " needs the refine/ files in the model directory"
+                                                           : " runs in low memory mode only (--memory low)"));
                 Request canvas = req;
                 canvas.width = p.width;
                 canvas.height = p.height;

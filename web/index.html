@@ -859,7 +859,7 @@ addEventListener('resize', () => fitFrame());
     text_encoder: '文本编码', text_refiner: '文本编码', keyframe: '关键帧编码', reference: '参考图编码', noise: '去噪',
     denoise: '去噪', vae: '视频解码', audio_vae: '音频解码', done: '封装'
   };
-  const ESTIMATES = {'480|3': [70, 100], '480|5': [170, 170], '768|5': [540, 540]};
+  const ESTIMATES = {'480|3': [70, 100], '480|5': [170, 170], '768|5': [540, 540], '768|15': [560, 620]};
   const V = {mode: 'txt2video', tasks: [], presets: [], preset: null, frame: null, last: null, refs: [], running: false,
              lastProgress: 0, timer: 0, t0: 0, items: [], current: null};
   const sleep = ms => new Promise(r => setTimeout(r, ms));
