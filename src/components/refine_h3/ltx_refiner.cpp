@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <thread>
 
 #include "common.hpp"
@@ -14,9 +15,7 @@ namespace axd {
 namespace {
 constexpr int kD = 4096, kHeads = 32, kHeadDim = 128, kC = 128, kCtx = 1024, kBlocks = 48, kFf = 16384;
 constexpr int kSolBlock = 64, kSolChunk = 8;
-const float kSigmas[] = {0.909375f, 0.725f, 0.421875f, 0.0f};
 const char *kTaus[] = {"tau1.0", "tau1.25", "tau1.5"};
-constexpr int kSteps = 3;
 // rows of a block's [9,D] modulation table
 enum { kShiftSa, kScaleSa, kGateSa, kShiftFf, kScaleFf, kGateFf, kShiftCa, kScaleCa, kGateCa };
 
@@ -421,6 +420,7 @@ void LtxRefiner::block(int index, const Buf &slot, const Ada &ada, const Ada &cl
 }
 
 std::vector<float> LtxRefiner::run(const std::vector<float> &latent, int T, int H, int W, uint64_t seed, bool keep_first_frame,
+                                   const std::vector<float> &sigmas,
                                    Timing &timing, Progress *progress, const char *stage) {
     const int64_t N = int64_t(T) * H * W, P = keep_first_frame ? int64_t(H) * W : 0;
     if (latent.size() != size_t(kC) * N) fail("ltx refiner: latent has the wrong size");
@@ -438,7 +438,13 @@ std::vector<float> LtxRefiner::run(const std::vector<float> &latent, int T, int 
     // noisy start in refiner token order; the frame-0 prefix stays clean
     const auto eps = torch_randn(seed, size_t(N) * kC);
     std::vector<float> z(size_t(N) * kC), clean0(size_t(P) * kC);
-    const float s0 = kSigmas[0];
+    const int steps = int(sigmas.size()) - 1;
+    if (steps < 1 || steps > int(std::size(kTaus)) || sigmas.back() != 0.0f)
+        fail("ltx refiner: the sigma schedule needs 2 to 4 values ending at 0");
+    for (int i = 0; i < steps; ++i)
+        if (!(sigmas[size_t(i)] > sigmas[size_t(i) + 1]) || sigmas[size_t(i)] > 1.0f)
+            fail("ltx refiner: the sigma schedule must descend from at most 1 to 0");
+    const float s0 = sigmas[0];
     for (int64_t p = 0; p < N; ++p) {
         const size_t src = size_t(order[size_t(p)]);
         for (int c = 0; c < kC; ++c) {
@@ -456,10 +462,10 @@ std::vector<float> LtxRefiner::run(const std::vector<float> &latent, int T, int 
     const std::vector<int64_t> vec = {1, kD};
     timing.prepare = now_s() - t0;
 
-    w_.stream->start(kSteps);
+    w_.stream->start(steps);
     const double t_steps = now_s();
-    for (int step = 0; step < kSteps; ++step) {
-        const float sigma = kSigmas[step], next = kSigmas[step + 1];
+    for (int step = 0; step < steps; ++step) {
+        const float sigma = sigmas[size_t(step)], next = sigmas[size_t(step) + 1];
         const auto t_now = time_embedding(*w_.shared_file, "adaln_single", sigma * 1000.0f);
         const auto t_prompt = time_embedding(*w_.shared_file, "prompt_adaln_single", sigma * 1000.0f);
         for (size_t i = 0; i < host.size(); ++i) host[i] = f32_to_bf16(z[i]);
@@ -511,11 +517,11 @@ std::vector<float> LtxRefiner::run(const std::vector<float> &latent, int T, int 
         }
         for (size_t i = 0; i < z.size(); ++i) z[i] += bf16_to_f32(host[i]) * (next - sigma);
         std::copy(clean0.begin(), clean0.end(), z.begin());
-        AXD_LOG("ltx refiner step %d/%d (sigma %.4f -> %.4f): %.2f s", step + 1, kSteps, sigma, next, now_s() - tb);
-        if (progress) (*progress)(stage, step + 1, kSteps);
+        AXD_LOG("ltx refiner step %d/%d (sigma %.4f -> %.4f): %.2f s", step + 1, steps, sigma, next, now_s() - tb);
+        if (progress) (*progress)(stage, step + 1, steps);
     }
     timing.steps = now_s() - t_steps;
-    timing.step_count = kSteps;
+    timing.step_count = steps;
     timing.wait = w_.stream->wait_seconds();
     timing.io = w_.stream->io_seconds();
     w_.stream->finish();

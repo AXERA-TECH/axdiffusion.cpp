@@ -45,6 +45,7 @@ struct Preset {
     bool sol_ready = false;
     bool refined = false;  // stage 1 of the two-stage flow: the latent goes to the refiner, not the Sol VAE
     int out_width = 0, out_height = 0;  // two-stage: size of the finished video, which is what a request names
+    std::vector<float> refine_sigmas;   // two-stage: the refiner's noise schedule
 };
 
 std::string shape_text(const std::vector<int64_t> &shape) {
@@ -125,6 +126,8 @@ std::vector<Preset> load_presets(const ModelDir &dir) {
             auto o = p.at("output").get<std::vector<int>>();
             if (o.size() != 2 || o[0] <= 0 || o[1] <= 0) fail(v.name + ": a two-stage preset needs output [width, height]");
             v.out_width = o[0], v.out_height = o[1];
+            // the official two-stage schedule unless the preset names its own
+            v.refine_sigmas = p.value("refine_sigmas", std::vector<float>{0.909375f, 0.725f, 0.421875f, 0.0f});
         }
         out.push_back(std::move(v));
     }
@@ -481,13 +484,20 @@ public:
     Runtime &runtime() override { return *rt_; }
 
     // A two-stage preset is requested by the size of the finished video; stage 1 then runs on the preset's own
-    // (half-size) canvas.
+    // (half-size) canvas. When the two-stage files are not loaded (resident mode) and a single-stage preset of the
+    // same size and length exists, that one makes the video instead.
     Result run(const Request &req, Progress &progress) override {
         const int frame_count = req.frames > 1 ? req.frames : int(std::llround(3.0 * kVideoFps));
+        const int single_frames = vhost::video_geometry_frames(frame_count, req.width, req.height).frame_count;
+        const bool single_stage = std::any_of(presets_.begin(), presets_.end(), [&](const Preset &q) {
+            return !q.refined && q.sol_ready && q.width == req.width && q.height == req.height &&
+                   q.frame_count == single_frames;
+        });
         for (auto &p : presets_) {
             if (!p.refined) continue;
             const bool frames_match = vhost::video_geometry_frames(frame_count, p.width, p.height).frame_count == p.frame_count;
             if (p.out_width == req.width && p.out_height == req.height && frames_match) {
+                if (!two_stage_ready() && single_stage) break;
                 if (!two_stage_ready())
                     fail("preset " + p.name + (low_memory_ ? " needs the refine/ files in the model directory"
                                                            : " runs in low memory mode only (--memory low)"));
@@ -630,11 +640,12 @@ public:
                 AXD_LOG("video first frame encoded at %dx%d: %.2f s", preset.out_width, preset.out_height, now_s() - te);
             }
             // stage 2: the refiner denoises the adapter's latent
-            progress("refine", 0, 3);
+            progress("refine", 0, int(preset.refine_sigmas.size()) - 1);
             PhaseScope refine = refine_phase(r);
             LtxRefiner::Timing rt;
             // a video that starts from a given image keeps its first latent frame as the refiner's clean condition
-            ltx = refiner_->run(ltx, ltx_t, g.latent_h, g.latent_w, req.seed, keep_first, rt, &progress, "refine");
+            ltx = refiner_->run(ltx, ltx_t, g.latent_h, g.latent_w, req.seed, keep_first, preset.refine_sigmas, rt, &progress,
+                                 "refine");
             refine.end();
             r.seconds["refine"] = rt.steps;
             r.metrics["refine_prepare_s"] = rt.prepare;
