@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Add the low-memory files and the two-stage 15 s preset to an exported MiniMax-H3 video model directory.
+"""Add the low-memory files and the two-stage 5 s and 15 s presets to an exported MiniMax-H3 video model directory.
 
 The staged directory has the layout the model directory gets:
 
@@ -15,11 +15,17 @@ Files are hard-linked when the two directories share a filesystem.  SHA256SUMS i
 import argparse, hashlib, json, os, shutil
 from pathlib import Path
 
-PRESET = {"name": "768p/16:9/15s", "width": 672, "height": 384, "aspect_ratio": "16:9", "duration_seconds": 15,
-          "frame_count": 362, "latent": [107, 24, 42], "audio_t": 603, "sol_ready": False, "refined": True,
-          "output": [1344, 768]}
+PRESETS = [
+    {"name": "768p/16:9/5s/two-stage", "width": 672, "height": 384, "aspect_ratio": "16:9", "duration_seconds": 5,
+     "frame_count": 124, "latent": [37, 24, 42], "audio_t": 207, "sol_ready": False, "refined": True,
+     "output": [1344, 768], "refine_sigmas": [0.725, 0.421875, 0.0]},
+    {"name": "768p/16:9/15s", "width": 672, "height": 384, "aspect_ratio": "16:9", "duration_seconds": 15,
+     "frame_count": 362, "latent": [107, 24, 42], "audio_t": 603, "sol_ready": False, "refined": True,
+     "output": [1344, 768]},
+]
+OLD_NAMES = ("768p/16:9/5s/two-stage", "768p/16:9/15s")
 FORMAT = """
-## Low memory mode and the two-stage 15 s preset
+## Low memory mode and the two-stage presets
 
 These files are used only with `--memory low`; a resident process ignores them.
 
@@ -31,6 +37,9 @@ These files are used only with `--memory low`; a resident process ignores them.
   with the fixed prompt in `refine/ltx_prompt.safetensors`, and `refine/ltx_vae.safetensors` (kernels
   `axmodels/ltxvae/`) decodes the 1344x768 video.  For image-to-video, `refine/ltx_vae_encoder.safetensors`
   (kernels `axmodels/ltxenc/`) encodes the first frame at 1344x768 as the refiner's fixed first latent frame.
+- `768p/16:9/5s/two-stage` is the same flow for a 5 s 1344x768 video.  Its refiner starts at a lower noise level
+  (`refine_sigmas` 0.725, 0.421875, 0: 2 steps), which keeps the stage 1 subjects intact.  In low memory mode a
+  1344x768 5 s request uses it; a resident process makes that size with the single-stage `768p/16:9/5s` preset.
 """
 SETS = ("dit_stream/", "refine15/", "ltxdit/", "ltxvae/", "ltxenc/")
 
@@ -80,11 +89,12 @@ def main() -> int:
     man_path.write_text(json.dumps(man, indent=1) + "\n")
     pre_path = out / "config/presets.json"
     pre = json.loads(pre_path.read_text())
-    pre["presets"] = [p for p in pre["presets"] if p["name"] != PRESET["name"]] + [PRESET]
+    pre["presets"] = [p for p in pre["presets"] if p["name"] not in OLD_NAMES] + PRESETS
     pre_path.write_text(json.dumps(pre, indent=1) + "\n")
     fmt = out / "config/format.md"
     text = fmt.read_text()
-    cut = text.find("\n## Low memory mode and the two-stage 15 s preset")
+    cut = min((i for i in (text.find("\n## Low memory mode and the two-stage 15 s preset"),
+                            text.find("\n## Low memory mode and the two-stage presets")) if i >= 0), default=-1)
     fmt.write_text((text if cut < 0 else text[:cut]).rstrip("\n") + "\n" + FORMAT)
     changed += ["axmodels/manifest.json", "config/presets.json", "config/format.md"]
     sums_path = out / "SHA256SUMS"
