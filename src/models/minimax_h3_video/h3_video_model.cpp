@@ -544,6 +544,7 @@ public:
         const Preset &preset = select_preset(req.width, req.height, g);
         if (!preset.sol_ready && !preset.refined)
             fail("preset " + preset.name + " has no Sol VAE decoder kernels in this model directory");
+        if (preset.refined) progress("two-stage");  // lets the server weigh the stages of the two-stage flow
         if (preset.frame_count == g.frame_count) {
             if (g.latent_t != preset.latent_t || g.latent_h != preset.latent_h || g.latent_w != preset.latent_w ||
                 g.audio_t != preset.audio_t)

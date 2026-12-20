@@ -26,6 +26,7 @@ struct Job {
     JobState state = JobState::queued;
     std::string stage, error;
     int step = 0, total = 0;
+    bool two_stage = false;  // the model reported "two-stage": stage 1, bridge and refiner instead of one DiT pass
     int position = 0;  // place in the queue when submitted
     double created = 0, started = 0, finished = 0;
     Result result;

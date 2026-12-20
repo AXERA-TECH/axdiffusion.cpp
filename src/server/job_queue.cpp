@@ -42,6 +42,7 @@ std::shared_ptr<Job> JobQueue::submit(Request req) {
     Job *raw = job.get();
     job->progress.report = [this, raw](const std::string &stage, int step, int total) {
         std::lock_guard<std::mutex> l(mu_);
+        if (stage == "two-stage") raw->two_stage = true;
         raw->stage = stage;
         raw->step = step;
         raw->total = total;

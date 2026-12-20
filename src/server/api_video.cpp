@@ -114,17 +114,29 @@ int progress_percent(const Job &j) {
         const char *stage;
         int begin, weight;
     };
-    static const StageSpan spans[] = {
+    static const StageSpan one_pass[] = {
         {"text_encoder", 0, 3}, {"text_refiner", 0, 3}, {"keyframe", 3, 4}, {"reference", 3, 4},
         {"noise", 7, 0},        {"denoise", 7, 75},     {"vae", 82, 14},    {"audio_vae", 96, 2},
         {"done", 98, 2},
     };
+    // two-stage presets: stage 1 takes about half of the time, the refiner about a quarter
+    static const StageSpan two_stage[] = {
+        {"text_encoder", 0, 3}, {"text_refiner", 0, 3}, {"keyframe", 3, 4}, {"noise", 7, 0},
+        {"denoise", 7, 52},     {"bridge", 59, 4},      {"refine", 63, 25}, {"vae", 88, 8},
+        {"audio_vae", 96, 2},   {"done", 98, 2},
+    };
     const StageSpan *span = nullptr;
-    for (const auto &s : spans)
-        if (j.stage == s.stage) {
-            span = &s;
-            break;
-        }
+    auto find = [&](const auto &table) {
+        for (const auto &s : table)
+            if (j.stage == s.stage) {
+                span = &s;
+                break;
+            }
+    };
+    if (j.two_stage)
+        find(two_stage);
+    else
+        find(one_pass);
     if (!span) return 0;
     const double fraction = j.total > 0 ? std::max(0.0, std::min(1.0, double(j.step) / j.total)) : 0.0;
     return std::min(99, span->begin + int(span->weight * fraction));
